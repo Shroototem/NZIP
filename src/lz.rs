@@ -1,15 +1,17 @@
 //! Fast mode: LZ77 with Huffman-coded symbols, one independent stream per block.
 //!
-//! Matching is greedy over one hash table (a repeat of the last distance is tried first),
-//! with a window as large as the block. Literals go to their own Huffman-coded stream;
-//! each match is a sequence (literal run, match length, distance) whose length and
-//! distance buckets are Huffman-coded, followed by the bucket's extra bits.
+//! Matching tries the recent distances first, then a 5-byte and an 8-byte hash table, with
+//! two steps of lazy matching and a window as large as the block. Literals go to their own
+//! Huffman-coded streams; each match is a sequence (literal run, match length, distance)
+//! coded as one token (run bucket, length bucket, repeat index or "new"), then the
+//! buckets past 15, a new distance's log2 and the extra bits.
 //!
 //! Decoding is table driven and bounds-checked, so corrupt input can only produce an
 //! error, never undefined behaviour.
 //!
 //! block: n_seq:varint n_lit:varint raw:u8 lit_bytes:varint x4
-//!        tables (literal, literal-run, match-length, distance: 4-bit code lengths)
+//!        tables (literal, token, run past 15, length past 15, new distance: code
+//!        lengths, see `put_lengths`)
 //!        literal bitstreams (4, or the raw literals), sequence bitstream
 //! The literals left after the last sequence end the block.
 
@@ -20,13 +22,25 @@ const HASH_BITS: u32 = 17;
 /// Bits of the 8-byte (long match) hash table.
 const LONG_BITS: u32 = 16;
 /// Longest Huffman code (decode tables have 2^MAX_BITS entries).
-const MAX_BITS: u32 = 12;
-/// Alphabets: bytes; run / length buckets (see `bucket`); distance buckets (0 = repeat).
+const MAX_BITS: u32 = 13;
+/// Alphabets: bytes; run / length buckets (see `bucket`).
 const LIT_SYMS: usize = 256;
 const LEN_SYMS: usize = 16 + 2 * 28;
 /// Recent distances a match can repeat for free.
 const REPS: usize = 3;
-const DIST_SYMS: usize = REPS + 32;
+/// Sequence token: run bucket (15 = 15 or more), length bucket (likewise) and distance
+/// class (a repeat 0..REPS-1, or REPS = a new distance) in one symbol, so the coder sees
+/// how they go together (short runs with repeats, ...).
+const TOK_SYMS: usize = 16 * 16 * (REPS + 1);
+/// Run / length buckets from 15 on, after a token that says 15.
+const OVF_SYMS: usize = LEN_SYMS - 15;
+/// New distances: floor(log2(d)).
+const NEW_SYMS: usize = 32;
+
+#[inline(always)]
+fn token(rb: usize, lb: usize, dc: usize) -> usize {
+    (rb.min(15) * 16 + lb.min(15)) * (REPS + 1) + dc
+}
 
 // ---------------------------------------------------------------- buckets
 
@@ -80,18 +94,16 @@ fn use_dist(reps: &mut [usize; REPS], d: usize) -> usize {
 
 // ---------------------------------------------------------------- bits
 
-/// LSB-first bit writer into a buffer sized up front for `max_bits` (a put past that
-/// panics, never writes out of bounds).
+/// LSB-first bit writer; `max_bits` reserves the room up front (no regrowth).
 struct BitW {
     out: Vec<u8>,
-    pos: usize,
     acc: u64,
     n: u32,
 }
 
 impl BitW {
     fn new(max_bits: usize) -> BitW {
-        BitW { out: vec![0u8; max_bits / 8 + 16], pos: 0, acc: 0, n: 0 }
+        BitW { out: Vec::with_capacity(max_bits / 8 + 16), acc: 0, n: 0 }
     }
     /// Appends the low `k` (<= 32) bits of `v`, LSB first.
     #[inline(always)]
@@ -99,20 +111,17 @@ impl BitW {
         self.acc |= v << self.n;
         self.n += k;
         if self.n >= 32 {
-            self.out[self.pos..self.pos + 4].copy_from_slice(&(self.acc as u32).to_le_bytes());
-            self.pos += 4;
+            self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
             self.acc >>= 32;
             self.n -= 32;
         }
     }
     fn finish(mut self) -> Vec<u8> {
         while self.n > 0 {
-            self.out[self.pos] = self.acc as u8;
-            self.pos += 1;
+            self.out.push(self.acc as u8);
             self.acc >>= 8;
             self.n = self.n.saturating_sub(8);
         }
-        self.out.truncate(self.pos);
         self.out
     }
 }
@@ -264,25 +273,71 @@ fn sym(r: &mut BitR, t: &[u16]) -> Result<usize, ()> {
     Ok((e >> 4) as usize)
 }
 
+/// Code lengths as 4-bit codes, two per byte: 0..=13 a length; 14 z: z + 2 zeros
+/// (z < 15), or 14 15 z1 z2: 17 + z1 + 16 z2 zeros; 15 r: the previous length r + 2
+/// more times. (Most of the token symbols are unused in a block: their zeros cost little.)
 fn put_lengths(out: &mut Vec<u8>, len: &[u8]) {
-    for p in len.chunks(2) {
+    const { assert!(MAX_BITS <= 13) };
+    let mut nib: Vec<u8> = Vec::with_capacity(len.len());
+    let mut i = 0;
+    while i < len.len() {
+        let l = len[i];
+        let mut run = 1;
+        while i + run < len.len() && len[i + run] == l {
+            run += 1;
+        }
+        if l == 0 && run >= 17 {
+            let k = run.min(17 + 255) - 17;
+            nib.extend_from_slice(&[14, 15, (k & 15) as u8, (k >> 4) as u8]);
+            i += k + 17;
+        } else if l == 0 && run >= 2 {
+            nib.extend_from_slice(&[14, (run - 2) as u8]);
+            i += run;
+        } else if l != 0 && run >= 3 && i > 0 && len[i - 1] == l {
+            let k = run.min(17);
+            nib.extend_from_slice(&[15, (k - 2) as u8]);
+            i += k;
+        } else {
+            nib.push(l);
+            i += 1;
+        }
+    }
+    for p in nib.chunks(2) {
         out.push(p[0] | p.get(1).map_or(0, |&b| b << 4));
     }
 }
 
 fn get_lengths(src: &[u8], i: &mut usize, n: usize) -> Result<Vec<u8>, String> {
     let e = || "corrupt LZ block".to_string();
-    let bytes = src.get(*i..*i + n.div_ceil(2)).ok_or_else(e)?;
-    *i += n.div_ceil(2);
-    let mut len = Vec::with_capacity(n + 1);
-    for &b in bytes {
-        len.push(b & 15);
-        len.push(b >> 4);
+    let mut k = *i * 2; // nibble position
+    let mut next = || -> Result<u8, String> {
+        let b = *src.get(k / 2).ok_or_else(e)?;
+        let v = if k & 1 == 0 { b & 15 } else { b >> 4 };
+        k += 1;
+        Ok(v)
+    };
+    let mut len: Vec<u8> = Vec::with_capacity(n);
+    while len.len() < n {
+        match next()? {
+            l @ 0..=13 => len.push(l),
+            14 => {
+                let z = match next()? {
+                    15 => 17 + next()? as usize + 16 * next()? as usize,
+                    z => z as usize + 2,
+                };
+                len.resize(len.len() + z, 0);
+            }
+            _ => {
+                let &l = len.last().ok_or_else(e)?;
+                let r = next()? as usize + 2;
+                len.resize(len.len() + r, l);
+            }
+        }
     }
-    len.truncate(n);
-    if len.iter().any(|&l| l as u32 > MAX_BITS) {
+    if len.len() != n || len.iter().any(|&l| l as u32 > MAX_BITS) {
         return Err(e());
     }
+    *i = k.div_ceil(2);
     Ok(len)
 }
 
@@ -329,55 +384,83 @@ fn knob(name: &str, def: usize) -> usize {
     crate::sys::dev_var(name).and_then(|v| v.parse().ok()).unwrap_or(def)
 }
 
-/// Hash table of `ways` most recent positions per 5-byte hash.
-struct Finder {
+/// Hash table of `ways` most recent positions per 5-byte hash. An entry holds the
+/// position in its low `pbits` bits and, above them, check bits from the same hash: most
+/// wrong candidates are rejected without loading their bytes (a cache miss in a big block).
+struct Finder<const W: usize> {
     t: Vec<u32>,
     bits: u32,
-    ways: usize,
     /// most recent position per 8-byte hash (empty: off): finds long matches the 5-byte
     /// table has lost to newer positions
     tl: Vec<u32>,
     lbits: u32,
+    pmask: u32,
 }
 
-impl Finder {
+impl<const W: usize> Finder<W> {
+    /// (slot, check bits) of the 5-byte hash at `i`
     #[inline(always)]
-    fn slot(&self, s: &[u8], i: usize) -> usize {
-        (((read64(s, i) << 24).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.bits)) as usize) * self.ways
+    fn slot(&self, s: &[u8], i: usize) -> (usize, u32) {
+        let h = (read64(s, i) << 24).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h >> (64 - self.bits)) as usize * W, (h >> (32 - self.bits)) as u32 & !self.pmask)
     }
     #[inline(always)]
-    fn lslot(&self, s: &[u8], i: usize) -> usize {
-        (read64(s, i).wrapping_mul(0x9FB2_1C65_1E98_DF25) >> (64 - self.lbits)) as usize
+    fn lslot(&self, s: &[u8], i: usize) -> (usize, u32) {
+        let h = read64(s, i).wrapping_mul(0x9FB2_1C65_1E98_DF25);
+        ((h >> (64 - self.lbits)) as usize, (h >> (32 - self.lbits)) as u32 & !self.pmask)
+    }
+    /// Starts loading the table slots of position `i`.
+    #[inline(always)]
+    fn prefetch(&self, s: &[u8], i: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if i + 8 <= s.len() {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let (h, _) = self.slot(s, i);
+            unsafe { _mm_prefetch(self.t.as_ptr().add(h) as *const i8, _MM_HINT_T0) };
+            if !self.tl.is_empty() {
+                let (hl, _) = self.lslot(s, i);
+                unsafe { _mm_prefetch(self.tl.as_ptr().add(hl) as *const i8, _MM_HINT_T0) };
+            }
+        }
     }
     #[inline(always)]
     fn insert(&mut self, s: &[u8], i: usize) {
         if !self.tl.is_empty() {
-            let hl = self.lslot(s, i);
-            self.tl[hl] = i as u32;
+            let (hl, tag) = self.lslot(s, i);
+            self.tl[hl] = i as u32 | tag;
         }
-        let h = self.slot(s, i);
-        if self.ways > 1 {
-            self.t.copy_within(h..h + self.ways - 1, h + 1);
+        let (h, tag) = self.slot(s, i);
+        self.push(h, i as u32 | tag);
+    }
+    /// `e` becomes the bucket's newest entry, the oldest drops out.
+    #[inline(always)]
+    fn push(&mut self, h: usize, e: u32) {
+        let b = &mut self.t[h..h + W];
+        for w in (1..W).rev() {
+            b[w] = b[w - 1];
         }
-        self.t[h] = i as u32;
+        b[0] = e;
     }
     /// Longest match for `i` among the bucket's positions (then `i` goes in): (pos, len).
     #[inline(always)]
     fn find(&mut self, s: &[u8], i: usize) -> Option<(usize, usize)> {
-        let h = self.slot(s, i);
+        let (h, tag) = self.slot(s, i);
+        self.prefetch(s, i + 1);
         let v = read32(s, i);
         let mut best: Option<(usize, usize)> = None;
         if !self.tl.is_empty() {
-            let hl = self.lslot(s, i);
-            let c = self.tl[hl] as usize;
-            self.tl[hl] = i as u32;
-            if c < i && read64(s, c) == read64(s, i) {
+            let (hl, ltag) = self.lslot(s, i);
+            let e = self.tl[hl];
+            self.tl[hl] = i as u32 | ltag;
+            let c = (e & self.pmask) as usize;
+            if (e ^ ltag) & !self.pmask == 0 && c < i && read64(s, c) == read64(s, i) {
                 best = Some((c, extend(s, c, i, 8)));
             }
         }
-        for w in 0..self.ways {
-            let c = self.t[h + w] as usize;
-            if c < i && read32(s, c) == v {
+        for w in 0..W {
+            let e = self.t[h + w];
+            let c = (e & self.pmask) as usize;
+            if (e ^ tag) & !self.pmask == 0 && c < i && read32(s, c) == v {
                 let l = extend(s, c, i, 4);
                 // the longest, but a nearer one wins unless the far one pays for its
                 // distance bits
@@ -386,10 +469,7 @@ impl Finder {
                 }
             }
         }
-        if self.ways > 1 {
-            self.t.copy_within(h..h + self.ways - 1, h + 1);
-        }
-        self.t[h] = i as u32;
+        self.push(h, i as u32 | tag);
         best
     }
 }
@@ -403,29 +483,47 @@ fn worth(len: usize, d: usize, rep: bool) -> i64 {
 
 /// Parse into literals and sequences: greedy, optionally one step lazy.
 fn parse(s: &[u8]) -> (Vec<u8>, Vec<Seq>) {
+    match knob("NZ_FWAYS", 1) {
+        2 => parse_w::<2>(s),
+        4 => parse_w::<4>(s),
+        _ => parse_w::<1>(s),
+    }
+}
+
+fn parse_w<const W: usize>(s: &[u8]) -> (Vec<u8>, Vec<Seq>) {
     let n = s.len();
     let mut lits = Vec::with_capacity(n / 2);
     let mut seqs = Vec::with_capacity(n / 16);
-    let ways = knob("NZ_FWAYS", 1).clamp(1, 8);
     let lbits = knob("NZ_FLONG", LONG_BITS as usize) as u32;
-    let mut f = Finder {
-        t: vec![0u32; (1 << knob("NZ_FHB", HASH_BITS as usize)) * ways],
+    // the tables are reused by the thread's next block: fresh ones would be faulted in
+    // page by page on every block
+    let (mut t, mut tl) = TABLES.with(|x| std::mem::take(&mut *x.borrow_mut()));
+    t.clear();
+    t.resize((1 << knob("NZ_FHB", HASH_BITS as usize)) * W, 0);
+    tl.clear();
+    tl.resize(if lbits > 0 { 1 << lbits } else { 0 }, 0);
+    let mut f = Finder::<W> {
+        t,
         bits: knob("NZ_FHB", HASH_BITS as usize) as u32,
-        ways,
-        tl: if lbits > 0 { vec![0u32; 1 << lbits] } else { Vec::new() },
+        tl,
         lbits: lbits.max(1),
+        // positions take the bits a block needs, check bits the rest
+        pmask: match usize::BITS - (n.max(2) - 1).leading_zeros() {
+            32.. => u32::MAX,
+            b => (1u32 << b) - 1,
+        },
     };
-    let lazy = knob("NZ_FLAZY", 1) != 0;
+    let lazy = knob("NZ_FLAZY", 2) != 0;
     let skip = knob("NZ_FSKIP", 7) as u32;
     let ins = knob("NZ_FINS", 0);
-    let lazy2 = knob("NZ_FLAZY", 1) >= 2;
+    let lazy2 = knob("NZ_FLAZY", 2) >= 2;
     let l2max = knob("NZ_FL2", 16);
     let mut anchor = 0;
     let mut reps = [1usize; REPS];
     let mut i = 1;
     // a repeat of one of the last two distances first (cheap, and its distance costs
     // nothing), else the hash tables: (start, source, length, is a repeat)
-    let probe = |f: &mut Finder, i: usize, reps: [usize; REPS]| -> Option<(usize, usize, usize, bool)> {
+    let probe = |f: &mut Finder<W>, i: usize, reps: [usize; REPS]| -> Option<(usize, usize, usize, bool)> {
         let v = read32(s, i);
         for r in reps {
             if i >= r && v == read32(s, i - r) {
@@ -493,8 +591,11 @@ fn parse(s: &[u8]) -> (Vec<u8>, Vec<Seq>) {
         }
     }
     lits.extend_from_slice(&s[anchor..]);
+    TABLES.with(|x| *x.borrow_mut() = (f.t, f.tl));
     (lits, seqs)
 }
+
+thread_local!(static TABLES: std::cell::RefCell<(Vec<u32>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) });
 
 pub fn compress(s: &[u8]) -> Vec<u8> {
     let (lits, seqs) = parse(s);
@@ -502,12 +603,22 @@ pub fn compress(s: &[u8]) -> Vec<u8> {
     for &b in &lits {
         fl[b as usize] += 1;
     }
-    let (mut fr, mut fm, mut fd) = (vec![0u32; LEN_SYMS], vec![0u32; LEN_SYMS], vec![0u32; DIST_SYMS]);
+    let (mut ft, mut fr, mut fm, mut fd) = (vec![0u32; TOK_SYMS], vec![0u32; OVF_SYMS], vec![0u32; OVF_SYMS], vec![0u32; NEW_SYMS]);
     for q in &seqs {
-        fr[bucket(q.lit as usize).0] += 1;
-        fm[bucket(q.len as usize).0] += 1;
-        fd[if (q.dist as usize) < REPS { q.dist as usize } else { dist_bucket(q.dist as usize - REPS).0 }] += 1;
+        let (rb, lb, dc) = (bucket(q.lit as usize).0, bucket(q.len as usize).0, (q.dist as usize).min(REPS));
+        ft[token(rb, lb, dc)] += 1;
+        if rb >= 15 {
+            fr[rb - 15] += 1;
+        }
+        if lb >= 15 {
+            fm[lb - 15] += 1;
+        }
+        if dc == REPS {
+            fd[dist_bucket(q.dist as usize - REPS).1 as usize] += 1;
+        }
     }
+    let lt = code_lengths(&ft);
+    let ct = codes(&lt);
     let (ll, lr, lm, ld) = (code_lengths(&fl), code_lengths(&fr), code_lengths(&fm), code_lengths(&fd));
     let (cl, cr, cm, cd) = (codes(&ll), codes(&lr), codes(&lm), codes(&ld));
     // literals that Huffman would shrink by under 0.5% (packed data) stay raw: copying
@@ -538,35 +649,29 @@ pub fn compress(s: &[u8]) -> Vec<u8> {
     };
     let ll = if raw { vec![0u8; LIT_SYMS] } else { ll };
     // per sequence at most 3 codes and 23 + 23 + 31 extra bits
-    let mut w = BitW::new(seqs.len() * (3 * MAX_BITS as usize + 77) + 64);
+    // per sequence at most 4 codes and 23 + 23 + 31 extra bits
+    let mut w = BitW::new(seqs.len() * (4 * MAX_BITS as usize + 77) + 64);
     for q in &seqs {
-        let (c, k, x) = bucket(q.lit as usize);
-        w.put(cr[c] as u64, lr[c] as u32);
-        w.put(x, k);
-        let (c, k, x) = bucket(q.len as usize);
-        w.put(cm[c] as u64, lm[c] as u32);
-        w.put(x, k);
-        if (q.dist as usize) < REPS {
-            w.put(cd[q.dist as usize] as u64, ld[q.dist as usize] as u32);
-        } else {
-            let (c, k, x) = dist_bucket(q.dist as usize - REPS);
-            w.put(cd[c] as u64, ld[c] as u32);
-            w.put(x, k);
+        let (rb, rk, rx) = bucket(q.lit as usize);
+        let (lb, lk, lx) = bucket(q.len as usize);
+        let dc = (q.dist as usize).min(REPS);
+        let t = token(rb, lb, dc);
+        w.put(ct[t] as u64, lt[t] as u32);
+        if rb >= 15 {
+            w.put(cr[rb - 15] as u64, lr[rb - 15] as u32);
+            w.put(rx, rk);
+        }
+        if lb >= 15 {
+            w.put(cm[lb - 15] as u64, lm[lb - 15] as u32);
+            w.put(lx, lk);
+        }
+        if dc == REPS {
+            let (_, b, x) = dist_bucket(q.dist as usize - REPS);
+            w.put(cd[b as usize] as u64, ld[b as usize] as u32);
+            w.put(x, b);
         }
     }
     let seq_bits = w.finish();
-    if crate::sys::dev_flag("NZ_FST") {
-        let lb: usize = lit_bits.iter().map(|b| b.len()).sum();
-        let bits = |f: &[u32], l: &[u8]| -> u64 { f.iter().zip(l).map(|(&f, &l)| f as u64 * l as u64).sum::<u64>() / 8 };
-        let xr: u64 = seqs.iter().map(|q| bucket(q.lit as usize).1 as u64).sum::<u64>() / 8;
-        let xm: u64 = seqs.iter().map(|q| bucket(q.len as usize).1 as u64).sum::<u64>() / 8;
-        let xd: u64 = seqs.iter().map(|q| if (q.dist as usize) < REPS { 0 } else { dist_bucket(q.dist as usize - REPS).1 as u64 }).sum::<u64>() / 8;
-        let reps = seqs.iter().filter(|q| (q.dist as usize) < REPS).count();
-        eprintln!(
-            "FST n {} lits {} litB {} seqs {} reps {} run {}+{} len {}+{} dist {}+{}",
-            s.len(), lits.len(), lb, seqs.len(), reps, bits(&fr, &lr), xr, bits(&fm, &lm), xm, bits(&fd, &ld), xd
-        );
-    }
     let mut out = Vec::with_capacity(lit_bits.iter().map(|b| b.len()).sum::<usize>() + seq_bits.len() + 256);
     write_varint(&mut out, seqs.len() as u64);
     write_varint(&mut out, lits.len() as u64);
@@ -574,7 +679,7 @@ pub fn compress(s: &[u8]) -> Vec<u8> {
     for b in &lit_bits {
         write_varint(&mut out, b.len() as u64);
     }
-    for l in [&ll, &lr, &lm, &ld] {
+    for l in [&ll, &lt, &lr, &lm, &ld] {
         put_lengths(&mut out, l);
     }
     for b in &lit_bits {
@@ -605,10 +710,11 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     }
     let mut i = 0;
     let ll = get_lengths(r, &mut i, LIT_SYMS)?;
-    let lr = get_lengths(r, &mut i, LEN_SYMS)?;
-    let lm = get_lengths(r, &mut i, LEN_SYMS)?;
-    let ld = get_lengths(r, &mut i, DIST_SYMS)?;
-    let (tl, tr, tm, td) = (table(&ll)?, table(&lr)?, table(&lm)?, table(&ld)?);
+    let lt = get_lengths(r, &mut i, TOK_SYMS)?;
+    let lr = get_lengths(r, &mut i, OVF_SYMS)?;
+    let lm = get_lengths(r, &mut i, OVF_SYMS)?;
+    let ld = get_lengths(r, &mut i, NEW_SYMS)?;
+    let (tl, tt, tr, tm, td) = (table(&ll)?, table(&lt)?, table(&lr)?, table(&lm)?, table(&ld)?);
     let mut brs: Vec<BitR> = Vec::with_capacity(4);
     for &b in &lit_bytes {
         brs.push(BitR { b: r.get(i..i.checked_add(b).ok_or_else(e)?).ok_or_else(e)?, pos: 0 });
@@ -659,19 +765,26 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     let mut lp = 0usize;
     let mut reps = [1usize; REPS];
     for _ in 0..n_seq {
-        let (base, k) = unbucket(sym(&mut br, &tr).map_err(|_| e())?);
-        let lit = base + br.bits(k) as usize;
-        let (base, k) = unbucket(sym(&mut br, &tm).map_err(|_| e())?);
-        let len = base + br.bits(k) as usize + MIN_MATCH;
-        let dc = sym(&mut br, &td).map_err(|_| e())?;
+        let t = sym(&mut br, &tt).map_err(|_| e())?;
+        let (rt, lt, dc) = (t / (16 * (REPS + 1)), t / (REPS + 1) % 16, t % (REPS + 1));
+        let lit = if rt < 15 {
+            rt
+        } else {
+            let (base, k) = unbucket(15 + sym(&mut br, &tr).map_err(|_| e())?);
+            base + br.bits(k) as usize
+        };
+        let len = MIN_MATCH
+            + if lt < 15 {
+                lt
+            } else {
+                let (base, k) = unbucket(15 + sym(&mut br, &tm).map_err(|_| e())?);
+                base + br.bits(k) as usize
+            };
         let d = if dc < REPS {
             reps[..=dc].rotate_right(1);
             reps[0]
         } else {
-            let b = (dc - REPS) as u32;
-            if b > 31 {
-                return Err(e());
-            }
+            let b = sym(&mut br, &td).map_err(|_| e())? as u32;
             let d = (1usize << b) | br.bits(b) as usize;
             reps.rotate_right(1);
             reps[0] = d;
@@ -745,6 +858,29 @@ mod tests {
             assert_eq!(super::decompress(&c, d.len()).unwrap(), d);
         }
         assert!(super::compress(&v).len() < v.len() / 4);
+    }
+
+    #[test]
+    fn lengths_roundtrip() {
+        let mut x = 7u64;
+        for n in [1usize, 2, 17, 18, 19, 256, 1024, 5000] {
+            for density in [0u64, 1, 3, 8] {
+                let len: Vec<u8> = (0..n)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if x % 8 < density { (x >> 8) as u8 % 14 } else { 0 }
+                    })
+                    .collect();
+                let mut b = vec![0xAA];
+                super::put_lengths(&mut b, &len);
+                b.push(0x55);
+                let mut i = 1;
+                assert_eq!(super::get_lengths(&b, &mut i, n).unwrap(), len);
+                assert_eq!(b[i], 0x55);
+            }
+        }
     }
 
     #[test]

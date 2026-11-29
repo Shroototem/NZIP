@@ -23,6 +23,7 @@ mod sais;
 mod sys;
 mod tables;
 mod textx;
+mod tune;
 mod x86;
 mod zlib;
 
@@ -41,6 +42,8 @@ USAGE:
   nzip -t [options] <archive.nz>                 test archive integrity
   nzip --bench [options] <file>                  compress + decompress in memory, verify
   nzip --info                                    show detected hardware
+  nzip --calibrate                               time fast compression on this computer
+                                                 again (thread count) and save the fastest
 
 MODES:
   (default)     max:  best compression that stays fast (word transform + BWT + neural CM coder)
@@ -61,6 +64,9 @@ OPTIONS:
   -m SIZE       exact memory budget, e.g. 4G (overrides --ram)
   -f            overwrite existing output
   -v            verbose
+
+The first fast compression on a computer times a few thread counts (once, a few seconds)
+and saves the fastest in nzip.cfg next to the program; -T or --cpu override it.
 ";
 
 struct Args {
@@ -74,6 +80,8 @@ struct Args {
     force: bool,
     verbose: bool,
     priority: sys::Priority,
+    /// -T or --cpu given (else fast compression uses the measured thread count)
+    explicit_threads: bool,
 }
 
 fn parse_size(s: &str) -> Option<usize> {
@@ -99,6 +107,7 @@ fn parse() -> Result<Args, String> {
         force: false,
         verbose: false,
         priority: sys::Priority::Low,
+        explicit_threads: false,
     };
     let mut cpu_pct = 99usize;
     let set_cmd = |a: &mut Args, c: &str| -> Result<(), String> {
@@ -115,11 +124,13 @@ fn parse() -> Result<Args, String> {
             "-t" | "--test" => set_cmd(&mut a, "t")?,
             "--bench" => set_cmd(&mut a, "bench")?,
             "--info" => set_cmd(&mut a, "info")?,
+            "--calibrate" => set_cmd(&mut a, "calibrate")?,
             "-h" | "--help" => return Err(USAGE.to_string()),
             "-o" => a.output = Some(it.next().ok_or("-o needs a path")?.into()),
             "--cpu" => {
                 let p: usize = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--cpu needs a percentage 1-100")?;
                 cpu_pct = p;
+                a.explicit_threads = true;
             }
             "--gpu" => {
                 let p: u64 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| *p <= 100).ok_or("--gpu needs a percentage 0-100")?;
@@ -138,7 +149,10 @@ fn parse() -> Result<Args, String> {
                 sys::set_ram_share(p);
             }
             "-p" | "--progress" => a.progress = true,
-            "-T" => a.threads = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?,
+            "-T" => {
+                a.threads = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?;
+                a.explicit_threads = true;
+            }
             "-b" => a.block = Some(it.next().as_deref().and_then(parse_size).filter(|&n| n > 0).ok_or("-b needs a size")?),
             "-m" => {
                 let m = it.next().as_deref().and_then(parse_size).filter(|&n| n > 0).ok_or("-m needs a size")?;
@@ -305,6 +319,7 @@ fn run(a: Args) -> io::Result<()> {
                 std::process::exit(2);
             }
         }
+        "calibrate" => tune::calibrate(a.threads, sys::cpus())?,
         "info" => {
             println!("logical CPUs : {}", sys::cpus());
             println!("RAM          : {:.1} GB total, {:.1} GB free, budget {:.1} GB", sys::total_ram() as f64 / 1e9, sys::free_ram() as f64 / 1e9, sys::mem_budget() as f64 / 1e9);
@@ -334,6 +349,10 @@ fn main() {
     };
     sys::set_priority(a.priority);
     let verbose = a.verbose;
+    let mut a = a;
+    if a.cmd == "c" && a.mode == Mode::Fast && !a.explicit_threads {
+        a.threads = tune::fast_threads(a.threads, sys::cpus());
+    }
     par::set_threads(a.threads);
     #[cfg(feature = "tune")]
     prof::start();
