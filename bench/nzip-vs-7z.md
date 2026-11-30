@@ -51,11 +51,6 @@ What changed:
 - Per-thread hash tables reused from block to block; bit writers without zero-filled
   buffers.
 - With the time saved: a second lazy step for matches shorter than 16.
-- Speed calibration: the first fast compression on a computer times 23 / 17 / 11 threads on
-  generated data (about 1.6 s, once) and saves the fastest in `nzip.cfg` next to the
-  program; `nzip --calibrate` measures again, `-T` / `--cpu` override it. Here: 23 threads
-  (1018 MB/s vs 985 at 17, 802 at 11). Fast archives are byte-identical at any thread
-  count (checked at 5, 12 and 23), so this only changes speed.
 
 ## Minecraft world sample (`data/bench/world`, no 7z reference)
 
