@@ -1,5 +1,8 @@
 //! Suffix array construction (SA-IS, Nong–Zhang–Chan; linear time) and the
 //! Burrows–Wheeler transform built on it. Pure integer code: identical results everywhere.
+//!
+//! Used by the GPU code (CPU fallback / verification); dev builds only for now.
+#![allow(dead_code)]
 
 const EMPTY: u32 = u32::MAX;
 

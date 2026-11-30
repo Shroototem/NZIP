@@ -7,6 +7,10 @@
 //!   the GPU or the CPU sorted them, and decompression never needs a GPU.
 //! * Every GPU result is verified on the device with an exact O(n) check. Any failure, a
 //!   block too big for free VRAM, or no usable GPU -> that block is sorted on the CPU.
+//!
+//! GPU foundation kept for GPU-accelerated fast mode work; not wired into the
+//! compressor yet (dev builds only), so most of it is unused for now.
+#![allow(dead_code)]
 
 #![allow(non_snake_case)]
 

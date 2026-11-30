@@ -4,6 +4,12 @@ Max mode measured 2026-11-27 (commit 5e265a0), fast mode 2026-11-30 (working tre
 736d062, archive version 13, not committed yet).
 7-Zip numbers are the fixed reference in [7z-ultra.md](7z-ultra.md) (7z was not re-run).
 
+**2026-11-30: max mode was removed; fast mode is the only mode** (archive version 14, same
+output as the fast numbers below, one header byte shorter). The max-mode tables below are
+history. Release binary 1.58 MB -> 0.79 MB. Decoding now runs one block per thread with a
+CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.130 ->
+0.108 s, incr 0.228 -> 0.208 s, exe 0.189 -> 0.170 s, jar 0.191 -> 0.187 s.
+
 - Machine: AMD Ryzen 9 3900X (12 cores / 24 threads), files in page cache, output on tmpfs.
 - nzip defaults: `--cpu 99`, `--gpu 99`, `--ram 99`, `--priority low`.
 - Compress: `nzip -c [--fast] -f <folder> -o out.nz`, wall clock (fast: best of 3, max: 1 run).

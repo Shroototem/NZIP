@@ -75,9 +75,9 @@ pub fn chunk_key(c: &[u8]) -> u64 {
 }
 
 /// End of the chunk starting at `s` in `b` (`last`: no more bytes follow `b`), or None if
-/// more bytes are needed to find it.
-#[inline]
-pub fn chunk_end(b: &[u8], s: usize, last: bool) -> Option<usize> {
+/// more bytes are needed to find it. (The plain reference for the chunker's fast path.)
+#[cfg(test)]
+fn chunk_end(b: &[u8], s: usize, last: bool) -> Option<usize> {
     let bits = avg_bits();
     let (min_chunk, max_chunk) = (1usize << (bits - 2), 1usize << (bits + 3));
     let lim = (s + max_chunk).min(b.len());
@@ -97,7 +97,7 @@ pub fn chunk_end(b: &[u8], s: usize, last: bool) -> Option<usize> {
     if lim - s == max_chunk || last { Some(lim) } else { None }
 }
 
-/// Mostly printable bytes (text of any kind, including UTF-8): coded by the BWT engine.
+/// Mostly printable bytes (text of any kind, including UTF-8): every copy is kept.
 pub fn texty(b: &[u8]) -> bool {
     let printable = b.iter().filter(|&&c| matches!(c, 9 | 10 | 13 | 32..=126) || c >= 128).count();
     !b.is_empty() && printable * 100 >= b.len() * 95
@@ -358,7 +358,7 @@ impl Index {
 /// In files that are not text (LZ coded), a copy whose source is closer than this in the
 /// stream is left to the LZ coder (it reaches that far and codes it as well, without
 /// breaking its context), unless it is at least NEAR_RUN long (then copying saves the
-/// parse time). Text goes to the BWT engine, which sees its whole block: it keeps every copy.
+/// parse time). Text keeps every copy.
 const NEAR: u64 = 16 << 20;
 /// Copies shorter than this are kept only if `worth` it.
 const SHORT: u64 = 4 << 10;
@@ -372,7 +372,7 @@ pub fn worth(b: &[u8]) -> bool {
 }
 
 /// Copies from earlier in the same file must be at least this long: short ones break the
-/// coder's context (and an x86 filter's addresses) for little gain. Small chunks pay off
+/// coder's context for little gain. Small chunks pay off
 /// across files, where no coder can reach.
 const SELF_MIN: u64 = 8 << 10;
 const NEAR_RUN: u64 = 64 << 10;

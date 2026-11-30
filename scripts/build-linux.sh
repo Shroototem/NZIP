@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build the Linux x86-64 release into target/dist/. One binary for every x86-64 CPU (AVX2 path
-# picked at run time) with optional NVIDIA GPU use (libcuda loaded at run time).
+# Build the Linux x86-64 release into target/dist/. One binary for every x86-64 CPU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

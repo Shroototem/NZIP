@@ -1,17 +1,4 @@
-//! Small shared helpers: CPU feature detection, entropy estimate, CRC-32.
-
-
-pub fn has_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        !crate::sys::dev_flag("NZIP_NO_AVX2")
-            && is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("bmi2")
-            && is_x86_feature_detected!("lzcnt")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    false
-}
+//! Small shared helpers: entropy estimate, CRC-32.
 
 /// Order-0 entropy in bits per byte, scaled by 1000 (8000 = random).
 pub fn entropy_milli(data: &[u8]) -> u32 {
@@ -100,10 +87,15 @@ fn crc_sw(mut c: u32, data: &[u8]) -> u32 {
     c
 }
 
-#[cfg(target_arch = "x86_64")]
-fn has_clmul() -> bool {
-    static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *H.get_or_init(|| std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("sse4.1"))
+/// Carry-less multiply CRC available (x86-64 with PCLMULQDQ).
+pub fn has_clmul() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *H.get_or_init(|| std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("sse4.1"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// CRC-32 by folding 128-bit lanes with carry-less multiplies (Intel's "Fast CRC

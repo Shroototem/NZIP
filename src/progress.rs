@@ -1,7 +1,6 @@
 //! Optional progress bar on stderr (the -p option).
 //!
-//! Finished blocks are counted exactly; inside a block the engines report the bytes they
-//! have coded, so long blocks still move the bar. The bar shows whichever is further.
+//! Counts finished blocks.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,15 +9,6 @@ use std::time::{Duration, Instant};
 static ON: AtomicBool = AtomicBool::new(false);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
-static WORK: AtomicU64 = AtomicU64::new(0);
-
-/// An engine coded `bytes` more of its input.
-#[inline]
-pub fn work(bytes: usize) {
-    if ON.load(Ordering::Relaxed) {
-        WORK.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-}
 
 /// A block of `bytes` input bytes is finished.
 pub fn block(bytes: u64) {
@@ -40,7 +30,6 @@ pub fn start(what: &str, total: u64, enabled: bool) -> Bar {
     }
     TOTAL.store(total.max(1), Ordering::Relaxed);
     BLOCKS.store(0, Ordering::Relaxed);
-    WORK.store(0, Ordering::Relaxed);
     ON.store(true, Ordering::Relaxed);
     let what = what.to_string();
     let s2 = stop.clone();
@@ -63,7 +52,7 @@ pub fn start(what: &str, total: u64, enabled: bool) -> Bar {
 
 fn draw(what: &str, t0: Instant) {
     let total = TOTAL.load(Ordering::Relaxed);
-    let done = BLOCKS.load(Ordering::Relaxed).max(WORK.load(Ordering::Relaxed).min(total * 99 / 100)).min(total);
+    let done = BLOCKS.load(Ordering::Relaxed).min(total);
     let frac = done as f64 / total as f64;
     let secs = t0.elapsed().as_secs_f64();
     let speed = done as f64 / 1e6 / secs.max(1e-3);

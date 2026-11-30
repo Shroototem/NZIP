@@ -3,11 +3,11 @@ name = "nzip"
 version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Universal lossless compressor: integer-only context mixing with an online neural mixer, deterministic on every CPU"
+description = "Fast lossless compressor: parallel LZ + Huffman, folder dedup, deterministic on every CPU"
 
 [features]
-# dev only: reads the NZ_* / NZIP_* environment switches (tuning, tracing, forced code
-# paths). NZ_K overrides model constants, so its archives need the same values to decode.
+# dev only: NZ_* / NZIP_* environment switches (tuning, tracing), --bench, the profiler
+# and the (not yet wired in) GPU code.
 tune = []
 
 [dependencies]

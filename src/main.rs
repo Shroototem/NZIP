@@ -1,58 +1,45 @@
 //! nzip: universal lossless compressor.
 
 mod archive;
-mod bwtc;
-mod cm;
 mod codec;
-mod coder;
 mod container;
 mod dedup;
+// GPU kernels: not used by the compressor yet, built in dev (tune) builds only
+#[cfg(feature = "tune")]
 mod gpu;
-mod lrm;
 mod lz;
-mod lzx;
-mod mix;
 mod outfile;
-mod mixer;
 mod par;
 #[cfg(feature = "tune")]
 mod prof;
 mod progress;
-mod rezip;
+#[cfg(feature = "tune")]
 mod sais;
 mod sys;
-mod tables;
-mod textx;
-mod x86;
+#[cfg(feature = "tune")]
 mod zlib;
 
-use container::{FLAG_DIR, Mode, Options};
+use container::{FLAG_DIR, Options};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::time::Instant;
 
 const USAGE: &str = "\
-nzip 1.0 - universal lossless compressor
+nzip 1.0 - fast lossless compressor
 
 USAGE:
   nzip -c [options] <file|folder> [-o out.nz]   compress (default output: <input>.nz)
   nzip -d [options] <archive.nz>  [-o out]       decompress
   nzip -t [options] <archive.nz>                 test archive integrity
-  nzip --bench [options] <file>                  compress + decompress in memory, verify
   nzip --info                                    show detected hardware
-
-MODES:
-  (default)     max:  best compression that stays fast (word transform + BWT + neural CM coder)
-  --fast        fast: maximum speed (LZ77 on every core)
 
 OPTIONS:
   --cpu PCT     share of logical CPUs to use, 1-100 (default 99, so the desktop
                 keeps a core)
   -T N          exact number of threads (overrides --cpu)
   -p            show a progress bar
-  -b SIZE       block size, e.g. 64M (default: automatic from cores, free RAM and VRAM)
-  --gpu PCT     share of free GPU memory to use, 0-100 (default 99; 0 = CPU only)
+  -b SIZE       block size, e.g. 8M (default 4M)
   --priority P  low (default), idle or normal: how much nzip yields the CPU and
                 disk to other programs; low keeps the desktop responsive and costs
                 nothing on an idle machine
@@ -67,7 +54,6 @@ struct Args {
     cmd: String,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
-    mode: Mode,
     threads: usize,
     progress: bool,
     block: Option<usize>,
@@ -92,7 +78,6 @@ fn parse() -> Result<Args, String> {
         cmd: String::new(),
         input: None,
         output: None,
-        mode: Mode::Max,
         threads: 0,
         progress: false,
         block: None,
@@ -103,7 +88,7 @@ fn parse() -> Result<Args, String> {
     let mut cpu_pct = 99usize;
     let set_cmd = |a: &mut Args, c: &str| -> Result<(), String> {
         if !a.cmd.is_empty() && a.cmd != c {
-            return Err(format!("choose one of -c, -d, -t, --bench, --info\n\n{USAGE}"));
+            return Err(format!("choose one of -c, -d, -t, --info\n\n{USAGE}"));
         }
         a.cmd = c.to_string();
         Ok(())
@@ -113,6 +98,7 @@ fn parse() -> Result<Args, String> {
             "-c" | "--compress" => set_cmd(&mut a, "c")?,
             "-d" | "--decompress" => set_cmd(&mut a, "d")?,
             "-t" | "--test" => set_cmd(&mut a, "t")?,
+            #[cfg(feature = "tune")]
             "--bench" => set_cmd(&mut a, "bench")?,
             "--info" => set_cmd(&mut a, "info")?,
             "-h" | "--help" => return Err(USAGE.to_string()),
@@ -121,6 +107,7 @@ fn parse() -> Result<Args, String> {
                 let p: usize = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--cpu needs a percentage 1-100")?;
                 cpu_pct = p;
             }
+            #[cfg(feature = "tune")]
             "--gpu" => {
                 let p: u64 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| *p <= 100).ok_or("--gpu needs a percentage 0-100")?;
                 gpu::set_share(p);
@@ -146,8 +133,8 @@ fn parse() -> Result<Args, String> {
             }
             "-f" => a.force = true,
             "-v" => a.verbose = true,
-            "--fast" => a.mode = Mode::Fast,
-            "--max" => a.mode = Mode::Max,
+            // the only mode (kept so older command lines still work)
+            "--fast" => {}
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
             _ => a.input = Some(x.into()),
         }
@@ -173,7 +160,7 @@ fn check_len(n: u64, total: u64) -> io::Result<()> {
 }
 
 fn run(a: Args) -> io::Result<()> {
-    let opts = Options { mode: a.mode, threads: a.threads, block_size: a.block, verbose: a.verbose };
+    let opts = Options { threads: a.threads, block_size: a.block, verbose: a.verbose };
     let need_input = || a.input.clone().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing input"));
     match a.cmd.as_str() {
         "c" | "compress" => {
@@ -196,7 +183,7 @@ fn run(a: Args) -> io::Result<()> {
                 let plan = archive::Plan::default();
                 let (st, (dups, rep)) = std::thread::scope(|sc| {
                     let planner = sc.spawn(|| archive::plan_folder(entries, opts.threads, &plan));
-                    let st = container::compress(&plan, total, FLAG_DIR, &mut out, &opts);
+                    let st = container::compress(&plan, FLAG_DIR, &mut out, &opts);
                     if st.is_err() {
                         plan.stop();
                     }
@@ -213,21 +200,17 @@ fn run(a: Args) -> io::Result<()> {
                 let f = File::open(&input)?;
                 let total = f.metadata()?.len();
                 let bar = progress::start("compressing", total, a.progress);
-                let st = container::compress(&container::FileSource(f, total), total, 0, &mut out, &opts)?;
+                let st = container::compress(&container::FileSource(f, total), 0, &mut out, &opts)?;
                 drop(bar);
                 st
             };
-            let ts = Instant::now();
             out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             guard.commit()?;
-            if sys::dev_flag("NZ_BT") {
-                eprintln!("sync+commit {:.3}s, done at {:.3}s", ts.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
-            }
             let dt = t0.elapsed().as_secs_f64();
             // real input size: duplicate files count although they are stored once
             let in_bytes = st.in_bytes + dup_bytes;
             eprintln!(
-                "{} -> {}: {} -> {} bytes ({:.3}%, {:.4} bpb) in {:.2}s, {:.2} MB/s [{:?}, {} blocks (largest {} MB), {} threads]",
+                "{} -> {}: {} -> {} bytes ({:.3}%, {:.4} bpb) in {:.2}s, {:.2} MB/s [{} blocks (largest {} MB), {} threads]",
                 input.display(),
                 out_path.display(),
                 in_bytes,
@@ -236,7 +219,6 @@ fn run(a: Args) -> io::Result<()> {
                 st.out_bytes as f64 * 8.0 / in_bytes.max(1) as f64,
                 dt,
                 mb(in_bytes) / dt,
-                opts.mode,
                 st.blocks,
                 st.largest.div_ceil(1 << 20),
                 opts.threads
@@ -280,12 +262,13 @@ fn run(a: Args) -> io::Result<()> {
             let all = n + extra;
             eprintln!("{}: {} bytes OK in {:.2}s, {:.2} MB/s", input.display(), all, dt, mb(all) / dt);
         }
+        #[cfg(feature = "tune")]
         "bench" => {
             let input = need_input()?;
             let data = std::fs::read(&input)?;
             let t0 = Instant::now();
             let mut comp = Vec::new();
-            let st = container::compress(&data, data.len() as u64, 0, io::Cursor::new(&mut comp), &opts)?;
+            let st = container::compress(&data, 0, io::Cursor::new(&mut comp), &opts)?;
             let tc = t0.elapsed().as_secs_f64();
             let t1 = Instant::now();
             let mut r = &comp[..];
@@ -295,7 +278,7 @@ fn run(a: Args) -> io::Result<()> {
             let td = t1.elapsed().as_secs_f64();
             let ok = back == data;
             println!(
-                "{}: {} -> {} ({:.4} bpb) | c {:.2}s {:.2} MB/s | d {:.2}s {:.2} MB/s | {:?} blocks {} x {}MB threads {} | {}",
+                "{}: {} -> {} ({:.4} bpb) | c {:.2}s {:.2} MB/s | d {:.2}s {:.2} MB/s | blocks {} threads {} | {}",
                 input.display(),
                 data.len(),
                 comp.len(),
@@ -304,10 +287,8 @@ fn run(a: Args) -> io::Result<()> {
                 mb(data.len() as u64) / tc,
                 td,
                 mb(data.len() as u64) / td,
-                opts.mode,
                 st.blocks,
-                st.block_size >> 20,
-                st.threads,
+                opts.threads,
                 if ok { "OK" } else { "MISMATCH" }
             );
             if !ok {
@@ -317,10 +298,9 @@ fn run(a: Args) -> io::Result<()> {
         "info" => {
             println!("logical CPUs : {}", sys::cpus());
             println!("RAM          : {:.1} GB total, {:.1} GB free, budget {:.1} GB", sys::total_ram() as f64 / 1e9, sys::free_ram() as f64 / 1e9, sys::mem_budget() as f64 / 1e9);
-            println!("AVX2 path    : {}", if codec::has_avx2() { "yes" } else { "no (portable path, same output)" });
+            println!("CRC-32       : {}", if codec::has_clmul() { "carry-less multiply (fast)" } else { "table (portable)" });
+            #[cfg(feature = "tune")]
             println!("GPU          : {}", gpu::describe());
-            let bs = container::choose_block_size(1 << 40, Mode::Max);
-            println!("max block    : {} MB here (decoding it needs ~{} MB RAM)", bs >> 20, container::block_mem(Mode::Max, bs) >> 20);
         }
         _ => {
             eprint!("{USAGE}");

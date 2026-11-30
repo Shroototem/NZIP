@@ -8,6 +8,10 @@
 //! building and tie breaks, stored / static / dynamic block choice) follows the C code
 //! step for step; a different order anywhere gives a valid but different stream.
 //! zlib (C) 1995-2024 Jean-loup Gailly and Mark Adler, zlib license.
+//!
+//! Kept for the GPU kernels (build.rs deflates the PTX, gpu.rs inflates it); dev
+//! builds only for now.
+#![allow(dead_code)]
 
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;

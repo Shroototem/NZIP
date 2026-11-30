@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-build nzip.exe for Windows x86-64 from Linux, into target/dist/.
-# Pure Rust, no DLLs: the GPU path loads nvcuda.dll at run time if present.
+# Pure Rust, no DLLs.
 # Needs the llvm-mingw toolchain and the official Rust Windows std in .sandbox/win.
 set -euo pipefail
 cd "$(dirname "$0")/.."
