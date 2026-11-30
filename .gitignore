@@ -1,10 +1,8 @@
-# Sandbox: toolchains, Python env, caches, scratch (recreated locally)
+# Sandbox: the Windows cross toolchain (.sandbox/win)
 /.sandbox/
-# Build output (packages from scripts/build-*.sh land in target/dist)
+# Build output: target/release (Linux), target/tune (Linux dev), target/windows
 /target/
-# Benchmark and training data (large, downloaded)
+# Benchmark data (large, downloaded)
 /data/
-# Trained model checkpoints and logs
-/models/
 # Archives made from this repo
 *.nz

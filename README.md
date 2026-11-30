@@ -68,14 +68,13 @@ Columns: size in bytes · compress time · decompress time. Details in
 ## Building
 
 ```
-cargo build --release                     # Linux; output target/release/nzip
-cargo build --release --features tune     # dev build: NZ_* tuning switches, --bench, profiler, GPU code
-scripts/build-linux.sh                    # target/dist/nzip-<ver>-linux-x86_64.tar.gz
-scripts/build-windows.sh                  # cross-build target/dist/nzip-<ver>-windows-x86_64.zip
-scripts/build-ptx.sh                      # only after editing gpu/sa.cu (needs nvcc)
-cargo test --release                      # unit tests
+cargo build --release                                       # Linux release: target/release/nzip
+cargo build --release --features tune --target-dir target/tune  # Linux dev build: NZ_* tuning switches, --bench, profiler, GPU code
+scripts/build-windows.sh                                    # Windows: target/windows/x86_64-pc-windows-gnullvm/release/nzip.exe
+scripts/build-ptx.sh                                        # only after editing gpu/sa.cu (needs nvcc)
+cargo test --release                                        # unit tests
 ```
 
-No dependencies beyond the Rust standard library. The GPU code (CUDA driver loaded at run
-time, kernels in `gpu/sa.cu`) is kept for upcoming GPU work and is built in dev builds
-only for now.
+No dependencies beyond the Rust standard library. nzip runs on the CPU only; the old GPU
+code (CUDA driver loaded at run time, kernels in `gpu/sa.cu`) is built in dev builds only
+and is not used.
