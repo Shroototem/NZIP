@@ -81,6 +81,11 @@ impl OutFile {
         if !self.force && self.dest.exists() {
             return Err(exists_err(&self.dest));
         }
+        if self.dest.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            // remove the old file first: renaming over it makes some file systems (btrfs,
+            // ext4) write the new file to disk at once
+            fs::remove_file(&self.dest)?;
+        }
         fs::rename(&self.tmp, &self.dest)?;
         unregister(&self.tmp);
         self.done = true;
@@ -176,6 +181,10 @@ fn merge(src: &Path, dst: &Path) -> io::Result<()> {
             }
         } else if to.is_dir() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is a folder", to.display())));
+        } else if to.symlink_metadata().is_ok() {
+            // remove the old file first: renaming over it makes some file systems (btrfs,
+            // ext4) write the new file to disk at once
+            fs::remove_file(&to)?;
         }
         fs::rename(e.path(), &to)?;
     }

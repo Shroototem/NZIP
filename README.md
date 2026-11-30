@@ -49,6 +49,8 @@ folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + 
 * Every block carries a CRC-32; a corrupt archive is reported, never unpacked silently.
 * About 3x the block size of RAM per block in flight; with less RAM fewer blocks run at
   once and the bytes are the same.
+* Unpacking keeps the latest output in memory (a quarter of the RAM budget) so repeated
+  pieces are copied from memory; writer threads create and write the files in parallel.
 
 ## Results (Ryzen 9 3900X, 24 threads; every archive extracted and compared)
 
@@ -62,8 +64,9 @@ in [bench/7z-ultra.md](bench/7z-ultra.md)), on ~1 GB samples of a Rust build tre
 | exe (executables) | 156,142,573 · 46.3 s · 1.56 s | 200,234,294 · 0.82 s · 0.18 s | +28.2% |
 | jar (Java archives) | 639,777,998 · 31.7 s · 3.76 s | 480,124,578 · 0.67 s · 0.19 s | **−25.0%** |
 
-Columns: size in bytes · compress time · decompress time. Details in
-[bench/nzip-vs-7z.md](bench/nzip-vs-7z.md).
+Columns: size in bytes · compress time · decompress time (`-t`, decode only). Extracting
+to disk (`-d`) takes 0.27-0.40 s for these sets, close to the time the file system needs to
+write 1 GB. Details in [bench/nzip-vs-7z.md](bench/nzip-vs-7z.md).
 
 ## Building
 

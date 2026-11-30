@@ -22,7 +22,10 @@ use crate::container::{read_varint, write_varint};
 use crate::dedup::Seg;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 pub struct Entry {
     pub rel: String,
@@ -486,36 +489,302 @@ fn safe_join(root: &Path, rel: &str) -> io::Result<PathBuf> {
 enum Part {
     /// the next bytes of the stream
     Stream(u64),
-    /// bytes [off, off + len) of an earlier file (or of this one)
-    Copy(PathBuf, u64, u64),
+    /// bytes [off, off + len) of entry `src`: an earlier file, or this one
+    Copy(usize, u64, u64),
+}
+
+/// An entry read from a manifest.
+struct Seen {
+    path: PathBuf,
+    kind: u8,
+    size: u64,
+    /// output position of the file's first byte (u64::MAX until the file is opened)
+    start: u64,
+    /// writes of this file still queued for the writer threads
+    pending: Arc<AtomicUsize>,
+}
+
+/// Output bytes [pos, pos + len) held in memory: `data[off..off + len]` of buffer `id`
+/// (a decoded block, or bytes read back from a file).
+struct Run {
+    pos: u64,
+    data: Arc<Vec<u8>>,
+    id: u64,
+    off: usize,
+    len: usize,
+}
+
+/// A slice of a buffer, to be written.
+type Slice = (Arc<Vec<u8>>, usize, usize);
+
+/// The file being written.
+struct Cur {
+    me: usize,
+    f: Arc<Target>,
+    parts: VecDeque<Part>,
+    /// file offset of `list`: everything before it is queued for the writers
+    at: u64,
+    /// pieces gathered into the next write, and their total length
+    list: Vec<Slice>,
+    len: usize,
+}
+
+/// Bytes per write.
+const CHUNK: usize = 1 << 20;
+/// Writes waiting for the writer threads (each may hold a decoded block).
+const QUEUE: usize = 16;
+
+type Job = (Arc<Target>, Arc<AtomicUsize>, u64, Vec<Slice>);
+
+/// A file or folder to create. Writer threads create it with its first write (so creating
+/// many small files runs in parallel too); folders above it are made when missing.
+struct Target {
+    path: PathBuf,
+    dir: bool,
+    file: std::sync::OnceLock<File>,
+    making: Mutex<()>,
+}
+
+impl Target {
+    fn new(path: PathBuf, dir: bool) -> Arc<Target> {
+        Arc::new(Target { path, dir, file: std::sync::OnceLock::new(), making: Mutex::new(()) })
+    }
+
+    fn open(f: File) -> Arc<Target> {
+        Arc::new(Target { path: PathBuf::new(), dir: false, file: std::sync::OnceLock::from(f), making: Mutex::new(()) })
+    }
+
+    /// The open file, created on first use (a folder: created, None).
+    fn get(&self) -> io::Result<Option<&File>> {
+        if let Some(f) = self.file.get() {
+            return Ok(Some(f));
+        }
+        let _g = self.making.lock().unwrap();
+        if self.dir {
+            fs::create_dir_all(&self.path)?;
+            return Ok(None);
+        }
+        if let Some(f) = self.file.get() {
+            return Ok(Some(f));
+        }
+        let f = match File::create(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(d) = self.path.parent() {
+                    fs::create_dir_all(d)?;
+                }
+                File::create(&self.path)?
+            }
+            r => r?,
+        };
+        Ok(Some(self.file.get_or_init(|| f)))
+    }
+}
+
+/// Runs one write job.
+fn run_job(t: &Target, off: u64, list: &[Slice], buf: &mut Vec<u8>) -> io::Result<()> {
+    let Some(f) = t.get()? else { return Ok(()) };
+    match list {
+        [] => Ok(()),
+        [(d, o, l)] => crate::sys::write_at(f, &d[*o..*o + *l], off),
+        _ => {
+            buf.clear();
+            for (d, o, l) in list {
+                buf.extend_from_slice(&d[*o..*o + *l]);
+            }
+            crate::sys::write_at(f, buf, off)
+        }
+    }
+}
+
+/// Writer threads: they gather the pieces of a write (copies included) into one buffer
+/// and write it at its offset, so several files and several parts of a file are written
+/// at once while the next blocks decode.
+struct Writers {
+    tx: Option<mpsc::SyncSender<Job>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    err: Arc<Mutex<Option<io::Error>>>,
+}
+
+impl Writers {
+    /// `n` threads, at most `queue` writes waiting.
+    fn new(n: usize, queue: usize) -> Writers {
+        let (tx, rx) = mpsc::sync_channel::<Job>(queue);
+        let rx = Arc::new(Mutex::new(rx));
+        let err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+        let threads = (0..n.max(1))
+            .map(|_| {
+                let (rx, err) = (rx.clone(), err.clone());
+                std::thread::spawn(move || {
+                    let mut buf: Vec<u8> = Vec::new();
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((f, pending, off, list)) = job else { break };
+                        if err.lock().unwrap().is_none()
+                            && let Err(e) = run_job(&f, off, &list, &mut buf)
+                        {
+                            err.lock().unwrap().get_or_insert(e);
+                        }
+                        drop((f, list));
+                        pending.fetch_sub(1, Ordering::Release);
+                    }
+                })
+            })
+            .collect();
+        Writers { tx: Some(tx), threads, err }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        match &*self.err.lock().unwrap() {
+            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn send(&self, job: Job) -> io::Result<()> {
+        job.1.fetch_add(1, Ordering::Relaxed);
+        let tx = self.tx.as_ref().ok_or_else(|| io::Error::other("writer stopped"))?;
+        tx.send(job).map_err(|_| io::Error::other("writer stopped"))
+    }
+
+    fn stop(&mut self) {
+        drop(self.tx.take());
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Writers {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Writer threads for unpacking with `threads` threads.
+fn writer_threads(threads: usize) -> usize {
+    crate::sys::dev_var("NZ_WR").and_then(|v| v.parse().ok()).unwrap_or((threads / 4).clamp(1, 8))
+}
+
+/// Output of a single-file archive: blocks go to the writer threads as positioned writes.
+pub struct FileSink {
+    queue: usize,
+    t: Arc<Target>,
+    pending: Arc<AtomicUsize>,
+    at: u64,
+    w: Writers,
+}
+
+impl FileSink {
+    pub fn new(f: File, threads: usize) -> FileSink {
+        let n = writer_threads(threads);
+        FileSink { queue: 2 * n, t: Target::open(f), pending: Arc::new(AtomicUsize::new(0)), at: 0, w: Writers::new(n, 2 * n) }
+    }
+
+    /// Waits for every write; the file is closed when this returns.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.w.stop();
+        self.w.check()
+    }
+}
+
+impl crate::container::Sink for FileSink {
+    fn holds(&self) -> u64 {
+        (self.queue * crate::container::BLOCK_SIZE) as u64
+    }
+
+    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+        self.w.check()?;
+        let len = d.len();
+        self.w.send((self.t.clone(), self.pending.clone(), self.at, vec![(Arc::new(d), 0, len)]))?;
+        self.at += len as u64;
+        Ok(())
+    }
+}
+
+impl Write for FileSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        crate::container::Sink::block(self, buf.to_vec())?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Waits until every queued write of a file is done.
+fn wait_written(p: &AtomicUsize) {
+    let mut spins = 0u32;
+    while p.load(Ordering::Acquire) > 0 {
+        spins += 1;
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
 }
 
 /// Writer that rebuilds the folder from the decompressed stream.
 pub struct Unpacker {
     root: PathBuf,
-    /// Files in stream order: path, and either its parts or the earlier file it duplicates.
-    files: std::collections::VecDeque<(PathBuf, Result<std::collections::VecDeque<Part>, PathBuf>)>,
-    cur: Option<(File, std::collections::VecDeque<Part>)>,
+    /// Files in stream order: entry index and its parts.
+    files: VecDeque<(usize, VecDeque<Part>)>,
+    cur: Option<Cur>,
     /// Bytes written by copying (duplicate files and repeated pieces; not in the stream).
     copied: u64,
-    /// path and kind of every entry so far (duplicates and copies point back at these)
-    seen: Vec<(PathBuf, u8)>,
+    /// every entry so far (duplicates and copies point back at these)
+    seen: Vec<Seen>,
     /// rounds read so far
     rounds: usize,
+    /// where the latest output bytes are held (all files, in output order): copies are
+    /// served from these buffers instead of reading files back
+    runs: VecDeque<Run>,
+    /// buffers the runs point into: id -> (runs, bytes); `kept` = their total bytes, at
+    /// most about `win`
+    held: std::collections::HashMap<u64, (usize, usize)>,
+    kept: usize,
+    win: usize,
+    /// next buffer id
+    ids: u64,
+    /// bytes output so far
+    pos: u64,
+    w: Writers,
+    /// copy source last opened for reading back (entry index, file)
+    src: Option<(usize, File)>,
 }
 
 impl Unpacker {
-    pub fn new(root: &Path) -> Unpacker {
-        Unpacker { root: root.to_path_buf(), files: Default::default(), cur: None, copied: 0, seen: Vec::new(), rounds: 0 }
+    pub fn new(root: &Path, threads: usize) -> Unpacker {
+        let win = match crate::sys::dev_var("NZ_WIN").and_then(|v| v.parse::<u64>().ok()) {
+            Some(mb) => (mb << 20).max(1 << 20),
+            None => (crate::sys::mem_budget() / 4).clamp(16 << 20, 4 << 30),
+        } as usize;
+        Unpacker {
+            root: root.to_path_buf(),
+            files: Default::default(),
+            cur: None,
+            copied: 0,
+            seen: Vec::new(),
+            rounds: 0,
+            runs: VecDeque::new(),
+            held: Default::default(),
+            kept: 0,
+            win,
+            ids: 0,
+            pos: 0,
+            w: Writers::new(writer_threads(threads), QUEUE),
+            src: None,
+        }
     }
 
     fn parse_manifest(&mut self, m: &[u8]) -> io::Result<()> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
-        fs::create_dir_all(&self.root)?;
+        if self.rounds == 0 {
+            fs::create_dir_all(&self.root)?;
+        }
         let mut r = io::Cursor::new(m);
         let n = read_varint(&mut r)?;
         self.rounds += 1;
-        let seen = &mut self.seen;
         for _ in 0..n {
             let mut k = [0u8];
             r.read_exact(&mut k)?;
@@ -524,26 +793,34 @@ impl Unpacker {
             r.read_exact(&mut name)?;
             let rel = String::from_utf8(name).map_err(|_| bad("bad path"))?;
             let p = safe_join(&self.root, &rel)?;
-            let src = |seen: &Vec<(PathBuf, u8)>, i: usize| match seen.get(i) {
-                Some((q, 0 | 3)) => Ok(q.clone()),
+            let me = self.seen.len();
+            let seen = &self.seen;
+            let src = |i: usize| match seen.get(i) {
+                Some(s) if s.kind == 0 || s.kind == 3 => Ok(s.size),
                 _ => Err(bad("bad copy source")),
             };
-            match k[0] {
-                1 => fs::create_dir_all(&p)?,
+            let mut parts = VecDeque::new();
+            let size = match k[0] {
+                1 => {
+                    self.w.send((Target::new(p.clone(), true), Arc::new(AtomicUsize::new(0)), 0, Vec::new()))?;
+                    0
+                }
                 0 => {
                     let size = read_varint(&mut r)?;
-                    self.files.push_back((p.clone(), Ok([Part::Stream(size)].into_iter().filter(|q| !matches!(q, Part::Stream(0))).collect())));
+                    parts.push_back(Part::Stream(size));
+                    size
                 }
                 2 => {
+                    // a duplicate: the whole earlier file
                     let i = read_varint(&mut r)? as usize;
-                    self.files.push_back((p.clone(), Err(src(seen, i)?)));
+                    let size = src(i)?;
+                    parts.push_back(Part::Copy(i, 0, size));
+                    size
                 }
                 3 => {
                     let size = read_varint(&mut r)?;
                     let count = read_varint(&mut r)?;
-                    let mut parts = std::collections::VecDeque::new();
                     let mut at = 0u64;
-                    let me = seen.len();
                     for _ in 0..count {
                         let v = read_varint(&mut r)?;
                         let l = v >> 1;
@@ -552,15 +829,16 @@ impl Unpacker {
                         } else {
                             let back = read_varint(&mut r)? as usize;
                             let off = read_varint(&mut r)?;
-                            let from = if back == 0 {
+                            let (from, have) = if back == 0 {
                                 // an earlier part of this same file
-                                if off.checked_add(l).is_none_or(|e| e > at) {
-                                    return Err(bad("bad copy source"));
-                                }
-                                p.clone()
+                                (me, at)
                             } else {
-                                src(seen, me.checked_sub(back).ok_or_else(|| bad("bad copy source"))?)?
+                                let i = me.checked_sub(back).ok_or_else(|| bad("bad copy source"))?;
+                                (i, src(i)?)
                             };
+                            if off.checked_add(l).is_none_or(|e| e > have) {
+                                return Err(bad("bad copy source"));
+                            }
                             parts.push_back(Part::Copy(from, off, l));
                         }
                         at = at.checked_add(l).ok_or_else(|| bad("bad piece"))?;
@@ -568,54 +846,151 @@ impl Unpacker {
                     if at != size {
                         return Err(bad("pieces do not add up to the file size"));
                     }
-                    self.files.push_back((p.clone(), Ok(parts)));
+                    size
                 }
                 _ => return Err(bad("bad entry kind")),
+            };
+            if k[0] != 1 {
+                parts.retain(|q| !matches!(q, Part::Stream(0) | Part::Copy(_, _, 0)));
+                self.files.push_back((me, parts));
             }
-            seen.push((p, k[0]));
+            self.seen.push(Seen { path: p, kind: k[0], size, start: u64::MAX, pending: Arc::new(AtomicUsize::new(0)) });
+        }
+        Ok(())
+    }
+
+    /// Drops the oldest runs while the buffers they hold exceed the window.
+    fn trim(&mut self) {
+        while self.kept > self.win && self.runs.len() > 1 {
+            let r = self.runs.pop_front().unwrap();
+            let h = self.held.get_mut(&r.id).unwrap();
+            h.0 -= 1;
+            if h.0 == 0 {
+                self.kept -= h.1;
+                self.held.remove(&r.id);
+            }
+        }
+    }
+
+    /// Hands the gathered pieces of the current file to the writers.
+    fn seal(&mut self) -> io::Result<()> {
+        let Some(c) = self.cur.as_mut() else { return Ok(()) };
+        if c.list.is_empty() {
+            return Ok(());
+        }
+        let list = std::mem::take(&mut c.list);
+        self.w.send((c.f.clone(), self.seen[c.me].pending.clone(), c.at, list))?;
+        c.at += c.len as u64;
+        c.len = 0;
+        Ok(())
+    }
+
+    /// Appends `data[off..off + len]` (buffer `id`) to the current file.
+    fn put(&mut self, data: &Arc<Vec<u8>>, id: u64, off: usize, len: usize) -> io::Result<()> {
+        // remember where these output bytes are
+        match self.runs.back_mut() {
+            Some(r) if r.id == id && r.off + r.len == off => r.len += len,
+            _ => {
+                self.runs.push_back(Run { pos: self.pos, data: data.clone(), id, off, len });
+                let h = self.held.entry(id).or_insert((0, data.len()));
+                if h.0 == 0 {
+                    self.kept += h.1;
+                }
+                h.0 += 1;
+            }
+        }
+        self.pos += len as u64;
+        let c = self.cur.as_mut().expect("a file is open");
+        match c.list.last_mut() {
+            Some(p) if Arc::ptr_eq(&p.0, data) && p.1 + p.2 == off => p.2 += len,
+            _ => c.list.push((data.clone(), off, len)),
+        }
+        c.len += len;
+        if c.len >= CHUNK {
+            self.seal()?;
+        }
+        Ok(())
+    }
+
+    /// Appends bytes [off, off + len) of entry `src` to the current file.
+    fn copy(&mut self, src: usize, off: u64, len: u64) -> io::Result<()> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad copy source");
+        let g = self.seen[src].start.checked_add(off).ok_or_else(bad)?;
+        let end = g.checked_add(len).ok_or_else(bad)?;
+        if end > self.pos {
+            return Err(bad());
+        }
+        let oldest = self.runs.front().map_or(self.pos, |r| r.pos);
+        if g >= oldest {
+            // in memory: point at the same buffers (new runs only go after `end`)
+            let mut q = g;
+            let mut j = self.runs.partition_point(|r| r.pos + r.len as u64 <= q);
+            while q < end {
+                let r = &self.runs[j];
+                let o = (q - r.pos) as usize;
+                let k = ((end - q) as usize).min(r.len - o);
+                let (data, id, at) = (r.data.clone(), r.id, r.off + o);
+                self.put(&data, id, at, k)?;
+                q += k as u64;
+                j += 1;
+            }
+            self.trim();
+            return Ok(());
+        }
+        // read back from the file once its queued writes are done
+        if self.cur.as_ref().is_some_and(|c| c.me == src) {
+            self.seal()?;
+        }
+        wait_written(&self.seen[src].pending);
+        if self.src.as_ref().is_none_or(|s| s.0 != src) {
+            self.src = Some((src, File::open(&self.seen[src].path)?));
+        }
+        let mut done = 0u64;
+        while done < len {
+            let k = (len - done).min(CHUNK as u64) as usize;
+            let mut b = vec![0u8; k];
+            crate::sys::read_at(&self.src.as_ref().unwrap().1, &mut b, off + done)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "copy source is too short"))?;
+            let id = self.ids;
+            self.ids += 1;
+            self.put(&Arc::new(b), id, 0, k)?;
+            self.trim();
+            done += k as u64;
         }
         Ok(())
     }
 
     /// Runs the copies at the front of the current file; closes it once it is complete.
     fn run_copies(&mut self) -> io::Result<()> {
-        let Some((f, parts)) = &mut self.cur else { return Ok(()) };
-        while let Some(Part::Copy(src, off, len)) = parts.front() {
-            let mut g = File::open(src)?;
-            g.seek(io::SeekFrom::Start(*off))?;
-            let n = io::copy(&mut g.take(*len), f)?;
-            if n != *len {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "copy source is too short"));
+        loop {
+            let Some(c) = &mut self.cur else { return Ok(()) };
+            match c.parts.front() {
+                Some(&Part::Copy(src, off, len)) => {
+                    c.parts.pop_front();
+                    self.copy(src, off, len)?;
+                    self.copied += len;
+                }
+                Some(Part::Stream(_)) => return Ok(()),
+                None => {
+                    self.seal()?;
+                    self.cur = None;
+                    return Ok(());
+                }
             }
-            self.copied += n;
-            parts.pop_front();
         }
-        if parts.is_empty() {
-            self.cur = None;
-        }
-        Ok(())
     }
 
     fn open_next(&mut self) -> io::Result<()> {
         while self.cur.is_none() {
-            match self.files.pop_front() {
-                Some((p, how)) => {
-                    if let Some(d) = p.parent() {
-                        fs::create_dir_all(d)?;
-                    }
-                    match how {
-                        // the original came earlier in the stream, so it is complete
-                        Err(src) => self.copied += fs::copy(&src, &p)?,
-                        Ok(parts) => {
-                            let f = File::create(&p)?;
-                            if !parts.is_empty() {
-                                self.cur = Some((f, parts));
-                                self.run_copies()?;
-                            }
-                        }
-                    }
-                }
-                None => return Ok(()),
+            let Some((i, parts)) = self.files.pop_front() else { return Ok(()) };
+            let f = Target::new(self.seen[i].path.clone(), false);
+            self.seen[i].start = self.pos;
+            if parts.is_empty() {
+                // an empty file: just create it
+                self.w.send((f, self.seen[i].pending.clone(), 0, Vec::new()))?;
+            } else {
+                self.cur = Some(Cur { me: i, f, parts, at: 0, list: Vec::new(), len: 0 });
+                self.run_copies()?;
             }
         }
         Ok(())
@@ -630,6 +1005,10 @@ impl Unpacker {
         if self.cur.is_some() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "archive ended before all files were written"));
         }
+        self.runs.clear();
+        self.held.clear();
+        self.w.stop();
+        self.w.check()?;
         Ok(self.copied)
     }
 }
@@ -639,27 +1018,45 @@ impl crate::container::Sink for Unpacker {
     fn side(&mut self, m: &[u8]) -> io::Result<()> {
         self.parse_manifest(m)
     }
-}
 
-impl Write for Unpacker {
-    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
-        let total = buf.len();
-        while !buf.is_empty() {
+    fn holds(&self) -> u64 {
+        // the window, plus a block per queued write
+        (self.win + QUEUE * crate::container::BLOCK_SIZE) as u64
+    }
+
+    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+        self.w.check()?;
+        let d = Arc::new(d);
+        let id = self.ids;
+        self.ids += 1;
+        let mut i = 0;
+        while i < d.len() {
             self.open_next()?;
-            let Some((f, parts)) = &mut self.cur else {
+            let Some(c) = &mut self.cur else {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "extra data after last file"));
             };
-            let Some(Part::Stream(left)) = parts.front_mut() else { unreachable!() };
-            let k = (*left).min(buf.len() as u64) as usize;
-            f.write_all(&buf[..k])?;
+            let Some(Part::Stream(left)) = c.parts.front_mut() else { unreachable!() };
+            let k = (*left).min((d.len() - i) as u64) as usize;
             *left -= k as u64;
-            buf = &buf[k..];
-            if *left == 0 {
-                parts.pop_front();
+            let last = *left == 0;
+            if last {
+                c.parts.pop_front();
+            }
+            self.put(&d, id, i, k)?;
+            i += k;
+            if last {
                 self.run_copies()?;
             }
         }
-        Ok(total)
+        self.trim();
+        Ok(())
+    }
+}
+
+impl Write for Unpacker {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        crate::container::Sink::block(self, buf.to_vec())?;
+        Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())

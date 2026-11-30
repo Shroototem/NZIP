@@ -17,6 +17,38 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-11-30 extraction speed (archive version 15, same archives)
+
+`-d` writes a fresh folder on btrfs (zstd:3) under the project; `-t` only decodes (no
+files). Best of 3 (old `-d`: 1 run), 24 threads. Archives and sizes are unchanged.
+
+| Data | old `-d` | new `-d` | speedup | `-t` (decode only) |
+|---|---:|---:|---:|---:|
+| obj (960 files) | 9.82 s | 0.27 s | 36x | 0.11 s |
+| incr (120 files) | 2.35 s | 0.35 s | 6.7x | 0.21 s |
+| exe (8 files) | 8.28 s | 0.40 s | 21x | 0.18 s |
+| jar (1,046 files) | 3.81 s | 0.35 s | 11x | 0.19 s |
+| text (14,184 files, 7,397 folders) | 6.79 s | 0.37 s | 18x | 0.05 s |
+| enwik9 (single file) | 1.18 s | 0.30 s | 3.9x | 0.21 s |
+
+Over an existing folder (`-f`): obj 1.24 -> 0.32 s, exe 1.03 -> 0.36 s, jar 2.2 -> 0.55 s.
+Writing the same 1 GB of files straight from memory (Python, 6 threads) takes ~0.17 s
+here, so `-d` is now close to the file system.
+
+What was slow, and the fix:
+* Repeated pieces (~256 B each) were each rebuilt with open + seek + read of the earlier
+  file on one thread. Now copies point into the decoded blocks still in memory (a window
+  of the latest output, a quarter of the RAM budget, counted against it); only copies
+  older than the window read the file back.
+* All file bytes went through one thread. Now writer threads gather each file's pieces
+  and write them with positioned writes; they also create the files and folders.
+* Duplicate files used `fs::copy` on files whose data was still in flight (forced
+  writeback); now they are copies from memory like any other piece.
+* Renaming onto an existing file makes btrfs/ext4 flush the new file to disk; the old file
+  is now removed first. The single-file output was also `fsync`ed; it is not any more
+  (folders never were).
+* Workers read their own blocks from the archive (the main thread only walks headers).
+
 ## 2026-11-30 round 4 (archive version 15, current)
 
 Dedup keeps near copies too (the fast LZ only sees its own 4 MB block); run / length

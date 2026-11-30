@@ -21,7 +21,7 @@ mod zlib;
 
 use container::{FLAG_DIR, Options};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufWriter};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -228,27 +228,29 @@ fn run(a: Args) -> io::Result<()> {
             let input = need_input()?;
             let test = a.cmd.starts_with('t');
             let t0 = Instant::now();
-            let mut r = BufReader::with_capacity(1 << 20, File::open(&input)?);
-            let h = container::read_header(&mut r)?;
+            let f = File::open(&input)?;
+            let len = f.metadata()?.len();
+            let r = container::AtFile(f, len);
+            let (h, at) = container::open(&r)?;
             let bar = progress::start(if test { "testing" } else { "decompressing" }, h.total, a.progress);
             // extra: bytes of duplicate files, copied rather than decoded
             let (n, extra) = if test {
-                (container::decompress(r, &h, io::sink(), a.threads)?, 0)
+                (container::decompress(&r, at, &h, io::sink(), a.threads)?, 0)
             } else {
                 let out_path = a.output.clone().unwrap_or_else(|| outfile::unpack_name(&input));
                 if h.flags & FLAG_DIR != 0 {
                     let guard = outfile::OutDir::create(&out_path, a.force)?;
-                    let mut u = archive::Unpacker::new(guard.temp_path());
-                    let n = container::decompress(r, &h, &mut u, a.threads)?;
+                    let mut u = archive::Unpacker::new(guard.temp_path(), a.threads);
+                    let n = container::decompress(&r, at, &h, &mut u, a.threads)?;
                     let extra = u.finish()?;
                     check_len(n, h.total)?;
                     guard.commit()?;
                     (n, extra)
                 } else {
                     let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
-                    let mut out = BufWriter::with_capacity(1 << 20, file);
-                    let n = container::decompress(r, &h, &mut out, a.threads)?;
-                    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+                    let mut out = archive::FileSink::new(file, a.threads);
+                    let n = container::decompress(&r, at, &h, &mut out, a.threads)?;
+                    out.finish()?;
                     check_len(n, h.total)?;
                     guard.commit()?;
                     (n, 0)
@@ -271,10 +273,9 @@ fn run(a: Args) -> io::Result<()> {
             let st = container::compress(&data, 0, io::Cursor::new(&mut comp), &opts)?;
             let tc = t0.elapsed().as_secs_f64();
             let t1 = Instant::now();
-            let mut r = &comp[..];
-            let h = container::read_header(&mut r)?;
+            let (h, at) = container::open(&comp)?;
             let mut back = Vec::with_capacity(data.len());
-            container::decompress(r, &h, &mut back, a.threads)?;
+            container::decompress(&comp, at, &h, &mut back, a.threads)?;
             let td = t1.elapsed().as_secs_f64();
             let ok = back == data;
             println!(

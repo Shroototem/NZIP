@@ -282,3 +282,24 @@ pub fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<(
     }
 }
 
+
+/// Writes all of `buf` at `off` without moving a shared file position.
+pub fn write_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.write_all_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            match f.seek_write(&buf[done..], off + done as u64)? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                k => done += k,
+            }
+        }
+        Ok(())
+    }
+}

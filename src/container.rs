@@ -152,11 +152,25 @@ pub trait Sink: Write {
     fn side(&mut self, _: &[u8]) -> io::Result<()> {
         Err(bad("unexpected folder manifest"))
     }
+    /// A decoded block (owned, so a sink can keep it without copying).
+    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+        self.write_all(&d)
+    }
+    /// Memory the sink may hold (blocks kept or queued), taken from the budget first.
+    fn holds(&self) -> u64 {
+        0
+    }
 }
 
 impl<S: Sink + ?Sized> Sink for &mut S {
     fn side(&mut self, d: &[u8]) -> io::Result<()> {
         (**self).side(d)
+    }
+    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+        (**self).block(d)
+    }
+    fn holds(&self) -> u64 {
+        (**self).holds()
     }
 }
 /// testing: side records are checked (CRC) and dropped
@@ -166,7 +180,6 @@ impl Sink for io::Sink {
     }
 }
 impl Sink for Vec<u8> {}
-impl Sink for io::BufWriter<std::fs::File> {}
 
 impl Source for Vec<u8> {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -367,6 +380,44 @@ pub fn read_header<R: Read>(r: &mut R) -> io::Result<Header> {
     Ok(Header { flags, total, block_size })
 }
 
+/// Archive bytes readable at any offset, so every worker reads its own blocks.
+pub trait At: Sync {
+    fn size(&self) -> u64;
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+/// An open archive file and its length.
+pub struct AtFile(pub std::fs::File, pub u64);
+
+impl At for AtFile {
+    fn size(&self) -> u64 {
+        self.1
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        crate::sys::read_at(&self.0, buf, off)
+    }
+}
+
+impl At for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let s = usize::try_from(off).ok().and_then(|o| self.get(o..o.checked_add(buf.len())?)).ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(s);
+        Ok(())
+    }
+}
+
+/// Reads the archive header; returns it and the offset of the first block.
+pub fn open(input: &dyn At) -> io::Result<(Header, u64)> {
+    let mut b = vec![0u8; input.size().min(64) as usize];
+    input.read_at(0, &mut b)?;
+    let mut r = &b[..];
+    let h = read_header(&mut r)?;
+    Ok((h, (b.len() - r.len()) as u64))
+}
+
 struct Raw {
     kind: u8,
     raw_len: usize,
@@ -403,12 +454,15 @@ fn unpack_block(b: &Raw, threads: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decompress the block stream after the header into `out`. Returns bytes written.
-pub fn decompress<R: Read, W: Sink>(mut input: R, h: &Header, mut out: W, threads: usize) -> io::Result<u64> {
+/// Decompress the blocks from offset `at` of `input` into `out`. Returns bytes written.
+/// The calling thread only walks the block headers; workers read and decode the payloads.
+pub fn decompress<W: Sink>(input: &dyn At, mut at: u64, h: &Header, mut out: W, threads: usize) -> io::Result<u64> {
     let bs = h.block_size as usize;
     let threads = threads.max(1);
-    // one block per thread, as memory allows
-    let workers = fit_threads(threads, block_mem(bs));
+    // one block per thread, as the memory left beside the sink allows
+    let left = crate::sys::mem_budget().saturating_sub(out.holds());
+    let workers = threads.min((left / block_mem(bs)) as usize).max(1);
+    let size = input.size();
     let mut written = 0u64;
     let mut done = false;
     par::pipeline(
@@ -419,25 +473,36 @@ pub fn decompress<R: Read, W: Sink>(mut input: R, h: &Header, mut out: W, thread
             if done {
                 return Ok(None);
             }
-            let kind = read_u8(&mut input)?;
+            // kind, two varints and the CRC fit in 25 bytes
+            let mut hb = [0u8; 25];
+            let n = (size.saturating_sub(at)).min(25) as usize;
+            input.read_at(at, &mut hb[..n])?;
+            let mut r = &hb[..n];
+            let kind = read_u8(&mut r)?;
             if kind == KIND_END {
                 done = true;
                 return Ok(None);
             }
-            let raw_len = read_varint(&mut input)? as usize;
-            let comp_len = read_varint(&mut input)? as usize;
+            let raw_len = read_varint(&mut r)? as usize;
+            let comp_len = read_varint(&mut r)? as usize;
             let max = if kind == KIND_SIDE { MAX_SIDE } else { bs.max(1) };
             if raw_len > max || comp_len > raw_len + (1 << 16) {
                 return Err(bad("corrupt block header"));
             }
             let mut c = [0u8; 4];
-            input.read_exact(&mut c)?;
+            r.read_exact(&mut c)?;
             let crc = u32::from_le_bytes(c);
-            let mut data = vec![0u8; comp_len];
-            input.read_exact(&mut data)?;
-            Ok(Some(Raw { kind, raw_len, crc, data }))
+            let off = at + (n - r.len()) as u64;
+            at = off + comp_len as u64;
+            if at > size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(Some((kind, raw_len, crc, off, comp_len)))
         },
-        |b: Raw| {
+        |(kind, raw_len, crc, off, comp_len): (u8, usize, u32, u64, usize)| {
+            let mut data = vec![0u8; comp_len];
+            input.read_at(off, &mut data)?;
+            let b = Raw { kind, raw_len, crc, data };
             if b.kind == KIND_SIDE {
                 return unpack_side(&b).map(|d| (true, d));
             }
@@ -450,8 +515,8 @@ pub fn decompress<R: Read, W: Sink>(mut input: R, h: &Header, mut out: W, thread
             if side {
                 out.side(&d)?;
             } else {
-                out.write_all(&d)?;
                 written += d.len() as u64;
+                out.block(d)?;
             }
             Ok(())
         },
