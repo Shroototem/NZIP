@@ -32,14 +32,14 @@ folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + 
    while earlier rounds compress, so compression starts right away. Identical files are
    stored once, and pieces of files that repeat earlier content anywhere in the folder
    (rebuilt programs, copies of a library) are stored as copies (content-defined chunks,
-   confirmed byte by byte) and rebuilt from the files already unpacked. Blocks are filled
-   with whole files and cut where the file type changes.
+   confirmed byte by byte, near or far) and rebuilt from the files already unpacked.
+   Blocks are filled with whole files and cut where the file type changes.
 2. **LZ.** Each 4 MB block is parsed by a hash-chain-free match finder (5- and 8-byte
    hashes with check bits, three repeat distances, two lazy steps) on its own core.
 3. **Coding.** Matches are joint Huffman tokens (literal run, length, distance kind) with
-   tables picked by the previous match; literals use tables picked by the previous byte,
-   and the first literals after a match are coded as differences from the byte the match
-   pointed at. Four literal streams decode side by side.
+   tables picked by the previous match and its literal run; literals use tables picked by
+   the previous byte, and the first literals after a match are coded as differences from
+   the byte the match pointed at. Four literal streams decode side by side.
 4. **Random-looking data** (JPEG, MP4, deflated zip entries) is scanned only for long
    repeats (the same zip entry in two jars) and otherwise stored at memcpy speed.
 
@@ -57,10 +57,10 @@ in [bench/7z-ultra.md](bench/7z-ultra.md)), on ~1 GB samples of a Rust build tre
 
 | Data | 7-Zip LZMA2 Ultra | nzip | Size vs 7-Zip |
 |---|---:|---:|---:|
-| obj (object files) | 72,980,940 · 41.2 s · 1.05 s | 80,522,639 · 0.64 s · 0.13 s | +10.3% |
-| incr (incremental caches) | 239,233,439 · 37.7 s · 2.61 s | 349,400,544 · 0.81 s · 0.23 s | +46.0% |
-| exe (executables) | 156,142,573 · 46.3 s · 1.56 s | 201,691,188 · 0.84 s · 0.18 s | +29.2% |
-| jar (Java archives) | 639,777,998 · 31.7 s · 3.76 s | 493,067,655 · 0.67 s · 0.19 s | **−22.9%** |
+| obj (object files) | 72,980,940 · 41.2 s · 1.05 s | 78,006,343 · 0.65 s · 0.11 s | +6.9% |
+| incr (incremental caches) | 239,233,439 · 37.7 s · 2.61 s | 342,700,844 · 0.81 s · 0.21 s | +43.2% |
+| exe (executables) | 156,142,573 · 46.3 s · 1.56 s | 200,234,294 · 0.82 s · 0.18 s | +28.2% |
+| jar (Java archives) | 639,777,998 · 31.7 s · 3.76 s | 480,124,578 · 0.67 s · 0.19 s | **−25.0%** |
 
 Columns: size in bytes · compress time · decompress time. Details in
 [bench/nzip-vs-7z.md](bench/nzip-vs-7z.md).

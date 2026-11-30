@@ -17,7 +17,32 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
-## Max mode (default)
+## 2026-11-30 round 4 (archive version 15, current)
+
+Dedup keeps near copies too (the fast LZ only sees its own 4 MB block); run / length
+overflow codes lengths 15..127 exactly; token tables also by the previous literal run (24
+tables, codes up to 12 bits so they stay in cache); later delta literals with 4 tables by
+the previous one; package-merge length limiting; unchecked reads in the parser. Best of 2-3,
+every archive extracted and diffed.
+
+| Set | 7z bytes | nzip bytes | vs 7z | 7z compress | nzip compress | 7z decompress | nzip decompress |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| obj | 72,980,940 | 78,006,343 | +6.9% | 41.24 s | **0.65 s** | 1.05 s | **0.11 s** |
+| incr | 239,233,439 | 342,700,844 | +43.2% | 37.69 s | **0.81 s** | 2.61 s | **0.21 s** |
+| exe | 156,142,573 | 200,234,294 | +28.2% | 46.31 s | **0.82 s** | 1.56 s | **0.18 s** |
+| jar | 639,777,998 | 480,124,578 | **-25.0%** | 31.71 s | **0.67 s** | 3.76 s | **0.19 s** |
+
+Against version 14 (same machine, back to back): obj -3.1%, incr -1.9%, exe -0.7%, jar
+-2.6%, ar -1.9%, exebig -0.7%, media -1.6%, rlib -1.3%, rmeta -2.0%, so -2.9%, silesia
+-0.6%; text +0.07%, enwik8 +0.01%, world +0.01%. Compress time the same; decode the same
+within noise (exe up to ~5%).
+
+Measured and not taken: far matches across blocks (incr -5.6% estimated, others < 0.5%,
+needs a format change and ~10% more compress CPU); 8 MB blocks + bigger hash (incr -2.2%,
++5-11% time); bigger long-match table / more inserts (-0.3..0.7% for +2-5% CPU); contexts
+for new distances (< 0.1%); 256 KB entropy sample (media slower).
+
+## Max mode (removed; history)
 
 | Set | 7z bytes | nzip bytes | vs 7z | 7z compress | nzip compress | 7z decompress | nzip decompress |
 |---|---:|---:|---:|---:|---:|---:|---:|

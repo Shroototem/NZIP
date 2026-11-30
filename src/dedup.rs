@@ -97,23 +97,15 @@ fn chunk_end(b: &[u8], s: usize, last: bool) -> Option<usize> {
     if lim - s == max_chunk || last { Some(lim) } else { None }
 }
 
-/// Mostly printable bytes (text of any kind, including UTF-8): every copy is kept.
-pub fn texty(b: &[u8]) -> bool {
-    let printable = b.iter().filter(|&&c| matches!(c, 9 | 10 | 13 | 32..=126) || c >= 128).count();
-    !b.is_empty() && printable * 100 >= b.len() * 95
-}
-
-/// The chunks of a file in order: (key, length), and whether the file starts like text
-/// (the plain reference for `chunk_round`).
+/// The chunks of a file in order: (key, length) (the plain reference for `chunk_round`).
 #[cfg(test)]
-fn chunk_file(p: &Path, size: u64) -> io::Result<(Vec<(u64, u32)>, bool)> {
+fn chunk_file(p: &Path, size: u64) -> io::Result<Vec<(u64, u32)>> {
     use std::io::Read;
     let mut f = File::open(p)?.take(size);
     let mut out = Vec::with_capacity((size >> avg_bits()) as usize + 1);
     let mut buf = vec![0u8; 4 << 20];
     let mut have = 0usize;
     let mut eof = false;
-    let mut text = None;
     loop {
         while !eof && have < buf.len() {
             let n = f.read(&mut buf[have..])?;
@@ -123,7 +115,6 @@ fn chunk_file(p: &Path, size: u64) -> io::Result<(Vec<(u64, u32)>, bool)> {
             have += n;
         }
         let b = &buf[..have];
-        let text = *text.get_or_insert_with(|| texty(&b[..have.min(64 << 10)]));
         let mut s = 0;
         while s < have {
             match chunk_end(b, s, eof) {
@@ -135,7 +126,7 @@ fn chunk_file(p: &Path, size: u64) -> io::Result<(Vec<(u64, u32)>, bool)> {
             }
         }
         if eof {
-            return Ok((out, text));
+            return Ok(out);
         }
         buf.copy_within(s..have, 0);
         have -= s;
@@ -197,7 +188,6 @@ struct SliceChunks {
     starts: Vec<u64>,
     keys: Vec<(u64, u32)>,
     cands: Vec<u64>,
-    text: bool,
 }
 
 /// `chunk_file` for every file of a round at once, with the same chunks. A boundary
@@ -207,7 +197,7 @@ struct SliceChunks {
 /// at the slice start; joining the slices in order, the real chain soon lands on one of
 /// the slice's boundaries, and from there on the slice's chunks are the real ones (the
 /// few before are keyed again).
-fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<(Vec<(u64, u32)>, bool)>> {
+fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<Vec<(u64, u32)>>> {
     let bits = avg_bits();
     let (min_chunk, max_chunk) = (1u64 << (bits - 2), 1u64 << (bits + 3));
     let mut jobs: Vec<(usize, u64, u64)> = Vec::new(); // (file in round, start, end)
@@ -232,7 +222,6 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
         let mut b = BUF.with(|x| std::mem::take(&mut *x.borrow_mut()));
         b.resize((b1 - b0) as usize, 0);
         read_at(&f, &mut b, b0)?;
-        let text = s == 0 && texty(&b[..b.len().min(64 << 10)]);
         // candidates in (s, b1]
         let mut cands = Vec::with_capacity(((b1 - s) >> bits) as usize * 2 + 8);
         gear_cands(&b, (s - b0) as usize, bits, b0, &mut cands);
@@ -251,24 +240,20 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
             p0 = end;
         }
         BUF.with(|x| *x.borrow_mut() = b);
-        Ok(SliceChunks { starts, keys, cands, text })
+        Ok(SliceChunks { starts, keys, cands })
     });
     // join each file's slices in order
-    let mut out: Vec<io::Result<(Vec<(u64, u32)>, bool)>> = Vec::with_capacity(round.len());
+    let mut out: Vec<io::Result<Vec<(u64, u32)>>> = Vec::with_capacity(round.len());
     let mut si = slices.into_iter();
     for (k, &(_, p, size)) in round.iter().enumerate() {
         let n = jobs.iter().filter(|j| j.0 == k).count();
         let mine: Vec<io::Result<SliceChunks>> = si.by_ref().take(n).collect();
         out.push((|| {
             let mut keys: Vec<(u64, u32)> = Vec::with_capacity((size >> bits) as usize + 1);
-            let mut text = false;
             let mut at = 0u64; // the real chain: next chunk starts here
             let mut f: Option<File> = None;
-            for (j, sl) in mine.into_iter().enumerate() {
+            for sl in mine {
                 let sl = sl?;
-                if j == 0 {
-                    text = sl.text;
-                }
                 // follow the real chain over the slice's candidates until it meets one of
                 // the slice's own chunk starts
                 let mut ci = 0;
@@ -297,7 +282,7 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
                     at = end;
                 }
             }
-            Ok((keys, text))
+            Ok(keys)
         })());
     }
     out
@@ -355,11 +340,6 @@ impl Index {
     }
 }
 
-/// In files that are not text (LZ coded), a copy whose source is closer than this in the
-/// stream is left to the LZ coder (it reaches that far and codes it as well, without
-/// breaking its context), unless it is at least NEAR_RUN long (then copying saves the
-/// parse time). Text keeps every copy.
-const NEAR: u64 = 16 << 20;
 /// Copies shorter than this are kept only if `worth` it.
 const SHORT: u64 = 4 << 10;
 
@@ -375,7 +355,6 @@ pub fn worth(b: &[u8]) -> bool {
 /// coder's context for little gain. Small chunks pay off
 /// across files, where no coder can reach.
 const SELF_MIN: u64 = 8 << 10;
-const NEAR_RUN: u64 = 64 << 10;
 
 fn push_lit(segs: &mut Vec<Seg>, len: u64) {
     if let Some(Seg::Lit(l)) = segs.last_mut() {
@@ -448,7 +427,7 @@ impl Dedup {
         lapt("chunked");
         // every chunk of the round: (key, stream offset), each file's on its own thread
     
-        let counts: Vec<usize> = chunks.iter().map(|c| c.0.len()).collect();
+        let counts: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
         let nk: usize = counts.iter().sum();
         let mut keys: Vec<(u64, u64)> = vec![(0, 0); nk];
         {
@@ -461,7 +440,7 @@ impl Dedup {
             }
             crate::par::for_chunks(slices, threads, |j, sl| {
                 let mut at = starts[o0 + j];
-                for (d, &(key, len)) in sl.iter_mut().zip(&chunks[j].0) {
+                for (d, &(key, len)) in sl.iter_mut().zip(&chunks[j]) {
                     *d = (key, at);
                     at += len as u64;
                 }
@@ -511,9 +490,8 @@ impl Dedup {
         lapt("found");
         let fis: Vec<usize> = (0..chunks.len()).collect();
         let res = crate::par::map(&fis, threads, |&j| {
-            let (ch, text) = (&chunks[j].0, chunks[j].1);
+            let ch = &chunks[j];
             let fi = o0 + j;
-            let base = starts[fi];
             let mut segs = Vec::new();
             for (i, &(_, len)) in ch.iter().enumerate() {
                 let len = len as u64;
@@ -526,15 +504,14 @@ impl Dedup {
                     }
                 }
             }
-            // near, short copies go back to the LZ coder
+            // every copy is kept, even a near one: the LZ coder only sees its own block;
+            // short copies within the file go back to it
             let mut kept = Vec::with_capacity(segs.len());
-            let mut at = base;
             for g in segs {
                 match g {
                     Seg::Copy { src, off, len } => {
                         let sf = files.partition_point(|f| f.0 < src);
-                        let near = !text && at - (starts[sf] + off) < NEAR && len < NEAR_RUN;
-                        if near || (sf == fi && len < SELF_MIN) {
+                        if sf == fi && len < SELF_MIN {
                             push_lit(&mut kept, len);
                         } else {
                             push_copy(&mut kept, src, off, len);
@@ -542,7 +519,6 @@ impl Dedup {
                     }
                     Seg::Lit(l) => push_lit(&mut kept, l),
                 }
-                at += g.len();
             }
             if kept.iter().any(|g| matches!(g, Seg::Copy { .. })) { Some(kept) } else { None }
         });
