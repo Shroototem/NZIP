@@ -154,7 +154,9 @@ pub trait Sink: Write {
     }
     /// A decoded block (owned, so a sink can keep it without copying).
     fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
-        self.write_all(&d)
+        let r = self.write_all(&d);
+        crate::pool::give(d);
+        r
     }
     /// Memory the sink may hold (blocks kept or queued), taken from the budget first.
     fn holds(&self) -> u64 {
@@ -418,22 +420,26 @@ pub fn open(input: &dyn At) -> io::Result<(Header, u64)> {
     Ok((h, (b.len() - r.len()) as u64))
 }
 
-struct Raw {
+struct Raw<'a> {
     kind: u8,
     raw_len: usize,
     crc: u32,
-    data: Vec<u8>,
+    data: &'a [u8],
 }
 
 fn unpack_payload(kind: u8, data: &[u8], raw_len: usize) -> Result<Vec<u8>, String> {
     match kind {
-        KIND_STORED => Ok(data.to_vec()),
+        KIND_STORED => {
+            let mut v = crate::pool::take(data.len());
+            v.extend_from_slice(data);
+            Ok(v)
+        }
         KIND_LZ => crate::lz::decompress(data, raw_len),
         _ => Err("unknown block kind".into()),
     }
 }
 
-fn unpack_side(b: &Raw) -> io::Result<Vec<u8>> {
+fn unpack_side(b: &Raw<'_>) -> io::Result<Vec<u8>> {
     let (&inner, data) = b.data.split_first().ok_or_else(|| bad("corrupt manifest"))?;
     let out = match inner {
         KIND_STORED => data.to_vec(),
@@ -446,8 +452,8 @@ fn unpack_side(b: &Raw) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn unpack_block(b: &Raw, threads: usize) -> io::Result<Vec<u8>> {
-    let out = unpack_payload(b.kind, &b.data, b.raw_len).map_err(|e| bad(&e))?;
+fn unpack_block(b: &Raw<'_>, threads: usize) -> io::Result<Vec<u8>> {
+    let out = unpack_payload(b.kind, b.data, b.raw_len).map_err(|e| bad(&e))?;
     if out.len() != b.raw_len || crate::codec::crc32_par(&out, threads) != b.crc {
         return Err(bad("CRC mismatch: archive is corrupt"));
     }
@@ -500,15 +506,25 @@ pub fn decompress<W: Sink>(input: &dyn At, mut at: u64, h: &Header, mut out: W, 
             Ok(Some((kind, raw_len, crc, off, comp_len)))
         },
         |(kind, raw_len, crc, off, comp_len): (u8, usize, u32, u64, usize)| {
-            let mut data = vec![0u8; comp_len];
-            input.read_at(off, &mut data)?;
-            let b = Raw { kind, raw_len, crc, data };
-            if b.kind == KIND_SIDE {
-                return unpack_side(&b).map(|d| (true, d));
+            // each worker reads payloads into the same buffer: fresh memory for every
+            // block made the kernel fault in new pages while copying
+            thread_local! {
+                static IN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
             }
-            let r = unpack_block(&b, threads);
-            crate::progress::block(b.raw_len as u64);
-            r.map(|d| (false, d))
+            IN.with_borrow_mut(|buf| {
+                if buf.len() < comp_len {
+                    buf.resize(comp_len, 0);
+                }
+                let data = &mut buf[..comp_len];
+                input.read_at(off, data)?;
+                let b = Raw { kind, raw_len, crc, data };
+                if b.kind == KIND_SIDE {
+                    return unpack_side(&b).map(|d| (true, d));
+                }
+                let r = unpack_block(&b, threads);
+                crate::progress::block(b.raw_len as u64);
+                r.map(|d| (false, d))
+            })
         },
         |r: io::Result<(bool, Vec<u8>)>| {
             let (side, d) = r?;

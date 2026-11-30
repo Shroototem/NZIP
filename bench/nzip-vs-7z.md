@@ -17,6 +17,50 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-11-30 extraction speed, round 2 (archive version 15, same archives)
+
+Fresh folder on btrfs (zstd:3) under the project, `sync` before each run, best of 5,
+24 threads. "before" = commit b4e8d1d. Every set extracted and diffed (all 11 lodestone
+sets, plus the Windows build under Wine).
+
+| Data | `-d` before | `-d` now | `-t` before | `-t` now | peak RAM before | peak RAM now |
+|---|---:|---:|---:|---:|---:|---:|
+| obj (960 files) | 0.283 s | 0.221 s | 0.112 s | 0.106 s | 797 MB | 529 MB |
+| incr (120 files) | 0.364 s | 0.290 s | 0.221 s | 0.199 s | 1004 MB | 597 MB |
+| exe (8 files) | 0.365 s | 0.295 s | 0.178 s | 0.163 s | 943 MB | 493 MB |
+| jar (1,046 files) | 0.352 s | 0.247 s | 0.194 s | 0.138 s | 755 MB | 526 MB |
+| text (14,184 files, 7,397 folders) | 0.391 s | 0.349 s | 0.049 s | 0.043 s | 240 MB | 239 MB |
+| ar / exebig / media | 0.278 / 0.396 / 0.403 s | 0.232 / 0.337 / 0.297 s | | | | |
+| rlib / rmeta / so | 0.333 / 0.358 / 0.306 s | 0.248 / 0.268 / 0.237 s | | | | |
+| single 1.37 GB file | 0.34 s | 0.32 s | | | | |
+
+With `-m 300M` peaks are now 199-271 MB (jar was 370 MB, over the budget).
+
+Where the time went, and the fix:
+* All writers shared one queue, so consecutive 1 MB writes of one file landed on different
+  threads, and the kernel lets only one write into a file at a time: the main thread waited
+  on the writers 50-85% of the run. Now each file goes to one writer (the least busy when
+  the file starts) and up to 256 MB of writes may be queued, so several files are written
+  at once while later blocks decode. exe 0.37 -> 0.28 s alone.
+* Writers copied each write's pieces (dedup copies ~256 B-4 KB) into one buffer before
+  writing; they now hand the pieces to the kernel as one `pwritev` (Linux).
+* Decoding used fresh memory for every block (output, literal buffers, input), so threads
+  queued on page faults and unmaps: jar `-t` took 0.19 s with 4 threads or 23. Blocks and
+  decoder buffers now come from a pool (src/pool.rs) and go back when written; each
+  worker reads payloads into its own reused buffer.
+* Incompressible blocks (raw literals) were copied twice in the decoder; literals are now
+  copied straight from the input. jar `-t` 0.19 -> 0.14 s.
+* The unpack window held the whole output (a quarter of the RAM budget, up to 4 GB). It
+  is now at most 256 MB and recycled; copies older than it are read back from the earlier
+  files by the writer threads (page cache), never by the main thread.
+
+Floors measured here: writing obj's files from memory (Python, 5 threads) 0.11 s on tmpfs,
+~0.17 s on btrfs; one file is written at ~4.3 GB/s (kernel takes one write per file at a
+time); just creating text's 14,184 empty files and 7,397 folders takes 0.45 s in Python
+(btrfs, ~22 µs per file at any thread count), so text is bound by file creation.
+Tried and not kept: more writers (5 is best), 256 KB / 4 MB writes (same), a 64 MB window
+(more read-backs, exe 0.36 s).
+
 ## 2026-11-30 extraction speed (archive version 15, same archives)
 
 `-d` writes a fresh folder on btrfs (zstd:3) under the project; `-t` only decodes (no

@@ -10,6 +10,7 @@ mod gpu;
 mod lz;
 mod outfile;
 mod par;
+mod pool;
 #[cfg(feature = "tune")]
 mod prof;
 mod progress;
@@ -248,7 +249,7 @@ fn run(a: Args) -> io::Result<()> {
                     (n, extra)
                 } else {
                     let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
-                    let mut out = archive::FileSink::new(file, a.threads);
+                    let mut out = archive::FileSink::new(file);
                     let n = container::decompress(&r, at, &h, &mut out, a.threads)?;
                     out.finish()?;
                     check_len(n, h.total)?;

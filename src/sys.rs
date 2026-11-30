@@ -283,6 +283,66 @@ pub fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<(
 }
 
 
+/// Writes the pieces one after another from `off` (no shared file position). On Unix the
+/// kernel copies straight from the pieces (pwritev); elsewhere they are joined in `buf` first.
+pub fn write_vec_at(f: &std::fs::File, parts: &[&[u8]], off: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    if let [p] = parts {
+        return write_at(f, p, off);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct IoVec {
+            base: *const u8,
+            len: usize,
+        }
+        unsafe extern "C" {
+            fn pwritev(fd: i32, iov: *const IoVec, cnt: i32, off: i64) -> isize;
+        }
+        let _ = buf;
+        // at most IOV_MAX (1024) pieces per call
+        let mut iov: Vec<IoVec> = Vec::with_capacity(parts.len().min(1024));
+        let (mut i, mut skip, mut at) = (0usize, 0usize, off);
+        while i < parts.len() {
+            iov.clear();
+            for (j, p) in parts[i..].iter().take(1024).enumerate() {
+                let s = if j == 0 { skip } else { 0 };
+                iov.push(IoVec { base: p[s..].as_ptr(), len: p.len() - s });
+            }
+            let n = unsafe { pwritev(f.as_raw_fd(), iov.as_ptr(), iov.len() as i32, at as i64) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            // move past what was written
+            let mut n = n as usize;
+            at += n as u64;
+            while i < parts.len() && n >= parts[i].len() - skip {
+                n -= parts[i].len() - skip;
+                skip = 0;
+                i += 1;
+            }
+            skip += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        buf.clear();
+        for p in parts {
+            buf.extend_from_slice(p);
+        }
+        write_at(f, buf, off)
+    }
+}
+
 /// Writes all of `buf` at `off` without moving a shared file position.
 pub fn write_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
     #[cfg(unix)]

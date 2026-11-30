@@ -797,7 +797,7 @@ fn huff_d1(v: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
 
 /// Decodes `huff_d1`'s stream of `n` symbols (`t`: the context tables one after another).
 fn huff_decode_d1(mut br: BitR, t: &[u16], n: usize) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; n];
+    let mut out = crate::pool::zeroed(n);
     let mask = (1u64 << MAX_BITS) - 1;
     let mut bad = false;
     let mut c = 0usize;
@@ -1080,7 +1080,7 @@ fn code(s: &[u8], lits: Vec<u8>, seqs: Vec<Seq>, packed: bool) -> Vec<u8> {
 
 /// One Huffman-coded byte stream of `n` symbols.
 fn huff_decode(mut br: BitR, t: &[u16], n: usize) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; n];
+    let mut out = crate::pool::zeroed(n);
     let mask = (1u64 << MAX_BITS) - 1;
     let mut bad = false;
     let mut k = 0;
@@ -1164,7 +1164,9 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     // literals first, all at once: four independent streams side by side (stream j
     // holds the j-th quarter), two codes per 64-bit read, each code's table picked by
     // the literal before it
-    let mut lits = vec![0u8; n_lit + 32];
+    // raw literals are copied straight from the input (no middle buffer: on incompressible
+    // blocks that copy and its zero fill were most of the memory traffic)
+    let mut lits = if raw { Vec::new() } else { crate::pool::zeroed(n_lit + 32) };
     let mask = (1u64 << MAX_BITS) - 1;
     let mut bad = false;
     let qb = quarters(n_lit);
@@ -1172,7 +1174,6 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
         if brs[0].b.len() != n_lit || brs[1..].iter().any(|b| !b.b.is_empty()) {
             return Err(e());
         }
-        lits[..n_lit].copy_from_slice(brs[0].b);
     } else {
         let m = (0..4).map(|j| qb[j + 1] - qb[j]).min().unwrap_or(0);
         let mut c = [0usize; 4];
@@ -1207,7 +1208,10 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     // sequences: copies run 16 bytes at a time into slack past the end (written over
     // later, never read before that)
     let cap = n + 32;
-    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    let mut out: Vec<u8> = crate::pool::take(cap);
+    let lsrc: &[u8] = if raw { brs[0].b } else { &lits };
+    // literal runs ending at least 16 bytes before this are copied 16 bytes at a time
+    let wild = lsrc.len().saturating_sub(16);
     let o = out.as_mut_ptr();
     let mut ol = 0usize;
     let mut br = BitR { b: seq_src, pos: 0 };
@@ -1247,7 +1251,7 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
         if lit - k > n_lit - lp || lit + len > n - ol || d == 0 || d > ol + lit || (k > 0 && (p0 >= n_d0 || k - 1 > n_d1 - p1)) {
             return Err(e());
         }
-        // safety: lp + lit - k <= n_lit (lits has 32 spare bytes), ol + lit + len <= n (out
+        // safety: lp + lit - k <= n_lit (wild copies only end before lsrc.len()), ol + lit + len <= n (out
         // has 32 spare bytes), p0 < n_d0 and p1 + k - 1 <= n_d1 when k > 0 (d1 has 8 spare
         // bytes), last <= ol (a match ended at ol), and copies only read bytes already written
         unsafe {
@@ -1270,12 +1274,16 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
                 ol += k;
             }
             let lit = lit - k;
-            let src = lits.as_ptr().add(lp);
+            let src = lsrc.as_ptr().add(lp);
             let dst = o.add(ol);
-            let mut j = 0;
-            while j < lit {
-                (dst.add(j) as *mut u128).write_unaligned((src.add(j) as *const u128).read_unaligned());
-                j += 16;
+            if lp + lit <= wild {
+                let mut j = 0;
+                while j < lit {
+                    (dst.add(j) as *mut u128).write_unaligned((src.add(j) as *const u128).read_unaligned());
+                    j += 16;
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(src, dst, lit);
             }
             ol += lit;
             lp += lit;
@@ -1312,11 +1320,14 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
             *o.add(ol) = v.wrapping_add(*o.add(ol - last));
             ol += 1;
         }
-        std::ptr::copy_nonoverlapping(lits.as_ptr().add(lp), o.add(ol), rest);
+        std::ptr::copy_nonoverlapping(lsrc.as_ptr().add(lp), o.add(ol), rest);
         // every byte of 0..n was written above
         out.set_len(n);
     }
     let _ = cap;
+    crate::pool::give(lits);
+    crate::pool::give(d0);
+    crate::pool::give(d1);
     Ok(out)
 }
 
