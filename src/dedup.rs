@@ -401,32 +401,45 @@ const OPEN_PER_JOB: usize = 4;
 /// Index shards (a power of two).
 const SHARDS: usize = 64;
 
-/// Files whose chunks are hashed per round (bounds memory; matching runs in stream order).
-const ROUND: usize = 512;
+/// Repeated chunks across the files of a folder, found round by round in stream order
+/// (a round's results are final once `round` returns, so its files can be packed while
+/// later rounds are still being read). The answers do not depend on how the files are cut
+/// into rounds: every chunk meets the index in stream order either way.
+pub struct Dedup {
+    shards: Vec<std::sync::Mutex<Index>>,
+    /// every file so far: (entry index, path, size), and its offset in the files' stream
+    files: Vec<(usize, std::path::PathBuf, u64)>,
+    starts: Vec<u64>,
+    total: u64,
+    t0: std::time::Instant,
+    tchunk: f64,
+}
 
-/// Finds the repeated chunks of `files` (entry index, path, size; in stream order).
-/// Returns, per file, its pieces when it has at least one copy. Copies only point at
-/// pieces that stay literal in their file, earlier in the stream.
-pub fn find(files: &[(usize, &Path, u64)], threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
-    // offsets of the files in their stream
-    let mut starts = Vec::with_capacity(files.len() + 1);
-    let mut total = 0u64;
-    for f in files {
-        starts.push(total);
-        total += f.2;
+impl Dedup {
+    /// `est_total`: about how many bytes all rounds hold (sizes the index).
+    pub fn new(est_total: u64) -> Dedup {
+        // the index in shards by key: a chunk only meets earlier chunks with its own key, so
+        // the shards run in parallel, each in stream order, with the same answers
+        let shards = (0..SHARDS).map(|_| std::sync::Mutex::new(Index::new((est_total >> avg_bits()) / SHARDS as u64))).collect();
+        Dedup { shards, files: Vec::new(), starts: Vec::new(), total: 0, t0: std::time::Instant::now(), tchunk: 0.0 }
     }
-    // the index in shards by key: a chunk only meets earlier chunks with its own key, so
-    // the shards run in parallel, each in stream order, with the same answers
-    let shards: Vec<std::sync::Mutex<Index>> = (0..SHARDS).map(|_| std::sync::Mutex::new(Index::new((total >> avg_bits()) / SHARDS as u64))).collect();
-    let shard_of = |key: u64| ((key >> 34) as usize) & (SHARDS - 1);
-    let mut out = Vec::with_capacity(files.len());
-    let tm = crate::sys::dev_flag("NZ_DDT");
-    let t0 = std::time::Instant::now();
-    let mut tchunk = 0.0;
-    for round in files.chunks(ROUND) {
+
+    /// The pieces of the next files (entry index, path, size; in stream order), for each
+    /// file that has at least one copy. Copies only point at pieces that stay literal in
+    /// their file, earlier in the stream.
+    pub fn round(&mut self, round: &[(usize, &Path, u64)], threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
+        let o0 = self.files.len();
+        for f in round {
+            self.starts.push(self.total);
+            self.total += f.2;
+            self.files.push((f.0, f.1.to_path_buf(), f.2));
+        }
+        let (files, starts, shards, t0) = (&self.files, &self.starts, &self.shards, self.t0);
+        let shard_of = |key: u64| ((key >> 34) as usize) & (SHARDS - 1);
+        let tm = crate::sys::dev_flag("NZ_DDT");
         let tc = std::time::Instant::now();
         let chunks = chunk_round(round, threads).into_iter().collect::<io::Result<Vec<_>>>()?;
-        tchunk += tc.elapsed().as_secs_f64();
+        let tchunk = tc.elapsed().as_secs_f64();
         let lapt = |w: &str| {
             if tm {
                 eprintln!("    {w} {:.3}", t0.elapsed().as_secs_f64());
@@ -434,7 +447,7 @@ pub fn find(files: &[(usize, &Path, u64)], threads: usize) -> io::Result<Vec<Opt
         };
         lapt("chunked");
         // every chunk of the round: (key, stream offset), each file's on its own thread
-        let o0 = out.len();
+    
         let counts: Vec<usize> = chunks.iter().map(|c| c.0.len()).collect();
         let nk: usize = counts.iter().sum();
         let mut keys: Vec<(u64, u64)> = vec![(0, 0); nk];
@@ -533,86 +546,87 @@ pub fn find(files: &[(usize, &Path, u64)], threads: usize) -> io::Result<Vec<Opt
             }
             if kept.iter().any(|g| matches!(g, Seg::Copy { .. })) { Some(kept) } else { None }
         });
-        out.extend(res);
-    }
-    if tm {
-        eprintln!("  dedup: {} files {} MB, chunking {tchunk:.3}s, chunk+index {:.3}s", files.len(), total >> 20, t0.elapsed().as_secs_f64());
-    }
-    let path_of: HashMap<usize, &Path> = files.iter().map(|&(i, p, _)| (i, p)).collect();
-    // every copy is compared with its source on its own: all files' copies, in groups,
-    // on every thread (a few big files would leave most threads idle)
-    let mut items: Vec<(usize, u64, usize, u64, u64)> = Vec::new(); // (file, at, src, off, len)
-    for (fi, segs) in out.iter().enumerate() {
-        let mut at = 0u64;
-        for g in segs.iter().flatten() {
-            if let Seg::Copy { src, off, len } = *g {
-                items.push((fi, at, src, off, len));
+        let out = res;
+            let path_of = |e: usize| files[files.partition_point(|f| f.0 < e)].1.as_path();
+        // every copy is compared with its source on its own: all files' copies, in groups,
+        // on every thread (a few big files would leave most threads idle)
+        let mut items: Vec<(usize, u64, usize, u64, u64)> = Vec::new(); // (file, at, src, off, len)
+        for (fi, segs) in out.iter().enumerate() {
+            let mut at = 0u64;
+            for g in segs.iter().flatten() {
+                if let Seg::Copy { src, off, len } = *g {
+                    items.push((o0 + fi, at, src, off, len));
+                }
+                at += g.len();
             }
-            at += g.len();
         }
-    }
-    if tm {
-        eprintln!("  dedup: {} copies, {} MB to confirm", items.len(), items.iter().map(|i| i.4).sum::<u64>() >> 20);
-    }
-    let mut groups: Vec<&[(usize, u64, usize, u64, u64)]> = Vec::new();
-    let (mut g0, mut bytes) = (0usize, 0u64);
-    for (k, it) in items.iter().enumerate() {
-        bytes += it.4;
-        if bytes >= 4 << 20 || k - g0 >= 1024 {
-            groups.push(&items[g0..=k]);
-            (g0, bytes) = (k + 1, 0);
+        if tm {
+            eprintln!("  dedup: {} copies, {} MB to confirm", items.len(), items.iter().map(|i| i.4).sum::<u64>() >> 20);
         }
-    }
-    if g0 < items.len() {
-        groups.push(&items[g0..]);
-    }
-    let ok: Vec<Result<Vec<bool>, (usize, io::Error)>> = crate::par::map(&groups, threads, |g| {
-        let mut open: HashMap<usize, File> = HashMap::new();
-        let mut scratch = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
-        let mut r = Vec::with_capacity(g.len());
-        for &(fi, at, src, off, len) in g.iter() {
-            let own = files[fi].0;
-            for e in [own, src] {
-                if !open.contains_key(&e) {
-                    // a few handles per job: jobs run on every thread, and the process may
-                    // only hold so many files open
-                    if open.len() >= OPEN_PER_JOB {
-                        open.retain(|&k, _| k == own || k == src);
+        let mut groups: Vec<&[(usize, u64, usize, u64, u64)]> = Vec::new();
+        let (mut g0, mut bytes) = (0usize, 0u64);
+        for (k, it) in items.iter().enumerate() {
+            bytes += it.4;
+            if bytes >= 4 << 20 || k - g0 >= 1024 {
+                groups.push(&items[g0..=k]);
+                (g0, bytes) = (k + 1, 0);
+            }
+        }
+        if g0 < items.len() {
+            groups.push(&items[g0..]);
+        }
+        let ok: Vec<Result<Vec<bool>, (usize, io::Error)>> = crate::par::map(&groups, threads, |g| {
+            let mut open: HashMap<usize, File> = HashMap::new();
+            let mut scratch = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+            let mut r = Vec::with_capacity(g.len());
+            for &(fi, at, src, off, len) in g.iter() {
+                let own = files[fi].0;
+                for e in [own, src] {
+                    if !open.contains_key(&e) {
+                        // a few handles per job: jobs run on every thread, and the process may
+                        // only hold so many files open
+                        if open.len() >= OPEN_PER_JOB {
+                            open.retain(|&k, _| k == own || k == src);
+                        }
+                        open.insert(e, File::open(path_of(e)).map_err(|x| (fi, x))?);
                     }
-                    open.insert(e, File::open(path_of[&e]).map_err(|x| (fi, x))?);
                 }
+                let same = same_at(&open[&own], at, &open[&src], off, len, &mut scratch).map_err(|x| (fi, x))?;
+                r.push(same && (len >= SHORT || worth(&scratch.0[..len as usize])));
             }
-            let same = same_at(&open[&own], at, &open[&src], off, len, &mut scratch).map_err(|x| (fi, x))?;
-            r.push(same && (len >= SHORT || worth(&scratch.0[..len as usize])));
+            Ok(r)
+        });
+        let mut verdict = Vec::with_capacity(items.len());
+        for r in ok {
+            match r {
+                Ok(v) => verdict.extend(v),
+                Err((fi, e)) => return Err(io::Error::new(e.kind(), format!("{}: {e}", files[fi].1.display()))),
+            }
         }
-        Ok(r)
-    });
-    let mut verdict = Vec::with_capacity(items.len());
-    for r in ok {
-        match r {
-            Ok(v) => verdict.extend(v),
-            Err((fi, e)) => return Err(io::Error::new(e.kind(), format!("{}: {e}", files[fi].1.display()))),
-        }
-    }
-    let mut verdict = verdict.into_iter();
-    let res = out
-        .into_iter()
-        .map(|segs| {
-            let segs = segs?;
-            let mut kept = Vec::with_capacity(segs.len());
-            for g in segs {
-                match g {
-                    Seg::Copy { src, off, len } if verdict.next().unwrap_or(false) => push_copy(&mut kept, src, off, len),
-                    g => push_lit(&mut kept, g.len()),
+        let mut verdict = verdict.into_iter();
+        let res = out
+            .into_iter()
+            .map(|segs| {
+                let segs = segs?;
+                let mut kept = Vec::with_capacity(segs.len());
+                for g in segs {
+                    match g {
+                        Seg::Copy { src, off, len } if verdict.next().unwrap_or(false) => push_copy(&mut kept, src, off, len),
+                        g => push_lit(&mut kept, g.len()),
+                    }
                 }
-            }
-            kept.iter().any(|g| matches!(g, Seg::Copy { .. })).then_some(kept)
-        })
-        .collect();
-    if tm {
-        eprintln!("  dedup: confirmed at {:.3}s", t0.elapsed().as_secs_f64());
+                kept.iter().any(|g| matches!(g, Seg::Copy { .. })).then_some(kept)
+            })
+            .collect();
+        if tm {
+            eprintln!("  dedup: confirmed at {:.3}s", t0.elapsed().as_secs_f64());
+        }
+        self.tchunk += tchunk;
+        if tm {
+            eprintln!("  dedup: {} files {} MB so far, chunking {:.3}s", self.files.len(), self.total >> 20, self.tchunk);
+        }
+        Ok(res)
     }
-    Ok(res)
 }
 
 /// Compares `len` bytes at `a_off` of `a` with `b_off` of `b` (a copy shorter than 1 MB

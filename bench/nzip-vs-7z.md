@@ -1,7 +1,7 @@
 # nzip vs 7-Zip LZMA2 Ultra
 
-Max mode measured 2026-11-27 (commit 5e265a0), fast mode 2026-11-29 (working tree on top of
-5e265a0, not committed yet).
+Max mode measured 2026-11-27 (commit 5e265a0), fast mode 2026-11-30 (working tree on top of
+736d062, archive version 13, not committed yet).
 7-Zip numbers are the fixed reference in [7z-ultra.md](7z-ultra.md) (7z was not re-run).
 
 - Machine: AMD Ryzen 9 3900X (12 cores / 24 threads), files in page cache, output on tmpfs.
@@ -22,14 +22,48 @@ Max mode measured 2026-11-27 (commit 5e265a0), fast mode 2026-11-29 (working tre
 
 ## Fast mode (`--fast`)
 
-Updated 2026-11-29 (archive version 12; best of 3, every archive extracted and diffed).
+Updated 2026-11-30 (archive version 13; best of 3, every archive extracted and diffed).
 
 | Set | 7z bytes | nzip bytes | vs 7z | 7z compress | nzip compress | 7z decompress | nzip decompress |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| obj | 72,980,940 | 88,769,244 | +21.6% | 41.24 s | **0.58 s** (72x) | 1.05 s | **0.11 s** |
-| incr | 239,233,439 | 366,097,814 | +53.0% | 37.69 s | **0.77 s** (49x) | 2.61 s | **0.20 s** |
-| exe | 156,142,573 | 208,313,126 | +33.4% | 46.31 s | **0.78 s** (59x) | 1.56 s | **0.15 s** |
-| jar | 639,777,998 | 504,347,996 | **-21.2%** | 31.71 s | **0.57 s** (56x) | 3.76 s | **0.16 s** |
+| obj | 72,980,940 | 80,522,639 | +10.3% | 41.24 s | **0.64 s** (65x) | 1.05 s | **0.13 s** |
+| incr | 239,233,439 | 349,400,544 | +46.0% | 37.69 s | **0.81 s** (46x) | 2.61 s | **0.23 s** |
+| exe | 156,142,573 | 201,691,188 | +29.2% | 46.31 s | **0.84 s** (55x) | 1.56 s | **0.18 s** |
+| jar | 639,777,998 | 493,067,655 | **-22.9%** | 31.71 s | **0.67 s** (47x) | 3.76 s | **0.19 s** |
+
+### Fast mode 2026-11-30 vs commit 736d062 (back to back, machine in use, best of 3)
+
+| Set | Size before | Size now | Change | Compress before | Compress now | Decompress before | Decompress now |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| obj | 88,769,244 | 80,522,639 | **-9.3%** | 0.597 s | 0.636 s | 0.123 s | 0.129 s |
+| incr | 366,097,814 | 349,400,544 | **-4.6%** | 0.801 s | 0.813 s | 0.217 s | 0.226 s |
+| exe | 208,313,126 | 201,691,188 | **-3.2%** | 0.837 s | 0.835 s | 0.165 s | 0.182 s |
+| jar | 504,347,996 | 493,067,655 | **-2.2%** | 0.655 s | 0.669 s | 0.175 s | 0.187 s |
+| world | 81,910,265 | 81,028,600 | **-1.1%** | 0.104 s | 0.124 s | 0.035 s | 0.041 s |
+| Minecraft NBT (68 MB) | 10,872,201 | 10,416,338 | **-4.2%** | | | | |
+
+Interleaved A/B runs: incr, exe and jar compress at the same speed; obj about 5% slower,
+world about 0.02 s slower.
+
+What changed:
+- Folder packing streams: files are planned (duplicates, repeated pieces) in rounds while
+  earlier rounds compress, so compression starts after the first round instead of after a
+  full read of the folder. Each round's file list is a side record in the archive.
+- The first 8 literals after a match are coded as their difference from the byte at the
+  match's distance (matched data often differs by a small step in a counter or field):
+  the first one and the next seven each get their own Huffman table. obj -5.8%.
+- 8 token tables, picked by the previous match (length class, new or repeated distance).
+- 8 literal tables, picked by the top 3 bits of the previous literal (each of the four
+  literal streams now codes a contiguous quarter, so the decoder keeps its four chains).
+- Distance slots: two per octave; 3 distance tables by match length.
+- Blocks that look random (deflated jar entries, XZ blobs) were stored as-is; now a cheap
+  scan finds long repeats in them (anchors at bytes below 8, SIMD scan, prefetched table
+  lookups): the same zip entry in two jars no longer costs twice. jar -1.7%, world -1%.
+- Skip step for match-less data grows more slowly (incr -0.7%, jar -0.4%).
+
+Tried and dropped: x86 call filter in fast mode (0.3-3% worse, rarely detected);
+16 literal tables (mixed, twice the decoder tables); 8 MB / 6 MB blocks (jar alignment
+luck, slower); larger hash table (incr -1.4% but 5-14% slower).
 
 ### Fast mode 2026-11-29 vs 2026-11-27 (back to back, same machine state)
 
@@ -63,6 +97,9 @@ XZ-compressed inside the database), and the .dat, .dat_old, .json, .sc, .zip, .c
 |---|---:|---:|---:|---:|---:|
 | max | 81,409,141 | 78,517,783 | **78,489,704** (-3.6%) | 3.36 s | 0.57 s |
 | fast | 81,919,266 | 81,919,266 | **81,910,265** | 0.09 s | 0.03 s |
+
+2026-11-30: fast 81,028,600 (0.12 s / 0.04 s); max 78,540,334 (+0.06%, blocks cut at
+other offsets now that the file list is no longer at the start of the stream).
 
 On the region file alone, max mode now gives 10.23 MB instead of 12.90 MB. Its 1024
 chunks are zlib streams, which rezip now finds and rebuilds bit for bit.

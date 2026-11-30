@@ -1,9 +1,13 @@
-//! Folder support: a folder becomes one stream (manifest + file contents), so similar files
-//! share one model and repeats across files are found by the match model.
+//! Folder support: a folder becomes one stream of file contents, so similar files share
+//! one model and repeats across files are found by the match model. Files are planned in
+//! rounds, so packing starts while later files are still being read; each round's
+//! manifest goes into the archive as a side record, just before the block that holds the
+//! round's first bytes (container.rs), and never into the stream itself.
 //!
 //! ```text
-//! manifest_len:u64le  manifest  contents...
-//! manifest = count:varint { kind:u8 path_len:varint path(utf-8, '/') extra }
+//! stream   = contents of every round, in entry order
+//! manifest = count:varint { kind:u8 path_len:varint path(utf-8, '/') extra }   one per round
+//!   (entry indices count on across rounds)
 //!   kind 0 = file, extra = size:varint (its bytes follow in the stream, in entry order)
 //!   kind 1 = folder, no extra
 //!   kind 2 = duplicate file, extra = index:varint of an earlier kind-0/3 entry with the
@@ -25,9 +29,9 @@ pub struct Entry {
     pub dir: bool,
     pub size: u64,
     pub path: PathBuf,
-    /// Index of an earlier entry with identical bytes (set by `find_dups`).
+    /// Index of an earlier entry with identical bytes (set by `plan_folder`).
     pub dup: Option<usize>,
-    /// The file's pieces when parts of it repeat earlier content (set by `find_repeats`).
+    /// The file's pieces when parts of it repeat earlier content (set by `plan_folder`).
     pub segs: Option<Vec<Seg>>,
 }
 
@@ -71,10 +75,11 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-pub fn manifest(entries: &[Entry]) -> Vec<u8> {
+/// The manifest of entries `a..b` (one round; indices stay global across rounds).
+pub fn manifest(entries: &[Entry], a: usize, b: usize) -> Vec<u8> {
     let mut m = Vec::new();
-    write_varint(&mut m, entries.len() as u64);
-    for (i, e) in entries.iter().enumerate() {
+    write_varint(&mut m, (b - a) as u64);
+    for (i, e) in entries.iter().enumerate().take(b).skip(a) {
         m.push(if e.dir { 1 } else if e.dup.is_some() { 2 } else if e.segs.is_some() { 3 } else { 0 });
         write_varint(&mut m, e.rel.len() as u64);
         m.extend_from_slice(e.rel.as_bytes());
@@ -154,68 +159,6 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(k)
 }
 
-/// Marks files whose bytes equal an earlier file's: they cost nothing in the stream and
-/// are copied when unpacking. Only files that share a size are read, and every match is
-/// confirmed byte by byte. Returns the bytes saved.
-pub fn find_dups(entries: &mut [Entry], threads: usize) -> io::Result<u64> {
-    use std::collections::HashMap;
-    let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, e) in entries.iter().enumerate() {
-        if !e.dir && e.size > 0 {
-            by_size.entry(e.size).or_default().push(i);
-        }
-    }
-    let cand: Vec<usize> = by_size.into_values().filter(|v| v.len() > 1).flatten().collect();
-    if cand.is_empty() {
-        return Ok(0);
-    }
-    let hashes = crate::par::map(&cand, threads, |&i| file_hash(&entries[i].path));
-    // first entry (in stream order) per (size, hash) is the original
-    let mut groups: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
-    for (&i, h) in cand.iter().zip(hashes) {
-        groups.entry((entries[i].size, h?)).or_default().push(i);
-    }
-    let pairs: Vec<(usize, usize)> = groups
-        .into_values()
-        .filter(|v| v.len() > 1)
-        .flat_map(|mut v| {
-            v.sort_unstable();
-            let first = v[0];
-            v.into_iter().skip(1).map(move |j| (first, j))
-        })
-        .collect();
-    let same = crate::par::map(&pairs, threads, |&(i, j)| same_bytes(&entries[i].path, &entries[j].path));
-    let mut saved = 0;
-    for (&(i, j), ok) in pairs.iter().zip(same) {
-        if ok? {
-            entries[j].dup = Some(i);
-            saved += entries[j].size;
-        }
-    }
-    Ok(saved)
-}
-
-/// Marks repeated pieces of files (see dedup.rs): they are copied from earlier files when
-/// unpacking instead of being compressed. Returns the bytes saved.
-pub fn find_repeats(entries: &mut [Entry], threads: usize) -> io::Result<u64> {
-    let files: Vec<(usize, &Path, u64)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| !e.dir && e.dup.is_none() && e.size >= crate::dedup::MIN_FILE)
-        .map(|(i, e)| (i, e.path.as_path(), e.size))
-        .collect();
-    let found = crate::dedup::find(&files, threads)?;
-    let idx: Vec<usize> = files.iter().map(|f| f.0).collect();
-    let mut saved = 0;
-    for (i, segs) in idx.into_iter().zip(found) {
-        if let Some(s) = &segs {
-            saved += s.iter().map(|g| if matches!(g, Seg::Copy { .. }) { g.len() } else { 0 }).sum::<u64>();
-        }
-        entries[i].segs = segs;
-    }
-    Ok(saved)
-}
-
 /// Bytes of a file that go into the stream: (offset, length) ranges.
 fn stream_ranges(e: &Entry) -> Vec<(u64, u64)> {
     match &e.segs {
@@ -232,15 +175,6 @@ fn stream_ranges(e: &Entry) -> Vec<(u64, u64)> {
             r
         }
     }
-}
-
-/// The packed stream (manifest, then every file's literal bytes), readable at any offset
-/// from any thread.
-pub struct PackSource {
-    head: Vec<u8>,
-    paths: Vec<PathBuf>,
-    /// (stream offset, file, offset in the file, length), in stream order
-    ext: Vec<(u64, u32, u64, u64)>,
 }
 
 /// Inside a big ELF file (program, library, object), the offsets in its stream bytes
@@ -306,23 +240,200 @@ const ELF_SPLIT: u64 = 64 << 20;
 /// Files at least this big and without an extension get blocks of their own.
 const BIG_FILE: u64 = 4 << 20;
 
-impl PackSource {
-    /// Returns the reader, the stream length, and preferred block cut points: every file
-    /// start, flagged where the extension group changes (and around big files without an
-    /// extension).
-    pub fn new(entries: &[Entry]) -> (PackSource, u64, Vec<(u64, bool)>) {
-        let m = manifest(entries);
-        let mut head = (m.len() as u64).to_le_bytes().to_vec();
-        head.extend_from_slice(&m);
-        let files: Vec<&Entry> = entries.iter().filter(|e| !e.dir && e.dup.is_none()).collect();
-        let ext = |e: &Entry| e.rel.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+/// Entries per round (a round's manifest and bytes are final once it is planned).
+const ROUND_ENTRIES: usize = 512;
+/// File bytes per round: small enough that packing starts soon after reading does, and a
+/// round's bytes are still in the page cache when its blocks read them.
+const ROUND_BYTES: u64 = 128 << 20;
+
+/// A piece of the packed stream: bytes [off, off + len) of a file.
+struct Piece {
+    file: u32,
+    off: u64,
+    len: u64,
+}
+
+#[derive(Default)]
+struct PlanState {
+    /// (stream offset, piece), in stream order
+    pieces: Vec<(u64, Piece)>,
+    paths: Vec<PathBuf>,
+    cuts: Vec<(u64, u8)>,
+    /// each round's manifest and the stream offset where its files' bytes start
+    sides: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
+    /// stream bytes planned so far
+    decided: u64,
+    done: bool,
+    stop: bool,
+    err: Option<(io::ErrorKind, String)>,
+}
+
+/// The packed stream of a folder as it is planned: round after round, the files' literal
+/// bytes, with each round's manifest as a side record (see the top of this file). The
+/// compressor reads planned bytes while later rounds are still being read, so packing
+/// starts right away.
+#[derive(Default)]
+pub struct Plan {
+    st: std::sync::Mutex<PlanState>,
+    cv: std::sync::Condvar,
+}
+
+impl Plan {
+    /// Asks the planner to stop (packing failed).
+    pub fn stop(&self) {
+        self.st.lock().unwrap().stop = true;
+    }
+}
+
+impl crate::container::Source for Plan {
+    fn read_at(&self, mut off: u64, buf: &mut [u8]) -> io::Result<()> {
+        // the pieces under the range (planned pieces never change), then the reads unlocked
+        let mut todo: Vec<(usize, u32, PathBuf, u64)> = Vec::new();
+        {
+            let st = self.st.lock().unwrap();
+            if off + buf.len() as u64 > st.decided {
+                return Err(io::Error::other("read past the planned stream"));
+            }
+            let mut k = st.pieces.partition_point(|p| p.0 <= off).saturating_sub(1);
+            let mut done = 0usize;
+            while done < buf.len() {
+                let (at, p) = (st.pieces[k].0, &st.pieces[k].1);
+                let inside = off - at;
+                let n = ((p.len - inside) as usize).min(buf.len() - done);
+                todo.push((n, p.file, st.paths[p.file as usize].clone(), p.off + inside));
+                done += n;
+                off += n as u64;
+                k += 1;
+            }
+        }
+        let mut done = 0usize;
+        let mut open: Option<(u32, File)> = None;
+        for (n, f, p, fo) in todo {
+            let named = |e: io::Error| {
+                let what = if e.kind() == io::ErrorKind::UnexpectedEof { "the file shrank while being read".to_string() } else { e.to_string() };
+                io::Error::new(e.kind(), format!("{}: {what}", p.display()))
+            };
+            if open.as_ref().is_none_or(|o| o.0 != f) {
+                open = Some((f, File::open(&p).map_err(named)?));
+            }
+            crate::sys::read_at(&open.as_ref().unwrap().1, &mut buf[done..done + n], fo).map_err(named)?;
+            done += n;
+        }
+        Ok(())
+    }
+    fn wait(&self, upto: u64) -> io::Result<Option<u64>> {
+        let mut st = self.st.lock().unwrap();
+        // strictly past `upto` (or complete): a block's end decision never depends on timing
+        while !st.done && st.decided <= upto {
+            st = self.cv.wait(st).unwrap();
+        }
+        if let Some((k, m)) = &st.err {
+            return Err(io::Error::new(*k, m.clone()));
+        }
+        Ok(st.done.then_some(st.decided))
+    }
+    fn cuts(&self, from: u64, to: u64) -> Vec<(u64, u8)> {
+        let st = self.st.lock().unwrap();
+        let a = st.cuts.partition_point(|c| c.0 <= from);
+        st.cuts[a..].iter().take_while(|c| c.0 < to).copied().collect()
+    }
+    fn sides(&self, from: usize) -> Vec<(u64, std::sync::Arc<Vec<u8>>)> {
+        self.st.lock().unwrap().sides.get(from..).unwrap_or(&[]).to_vec()
+    }
+}
+
+/// Plans the packed stream of a folder into `plan`, round by round (run beside the
+/// compressor, which packs each round as soon as it is planned). Per round: files equal
+/// to an earlier file become duplicates (only files that share a size are read; every
+/// match is confirmed byte by byte), repeated pieces become copies (dedup.rs), then the
+/// round's manifest and literal bytes are added. Returns the bytes left out of the stream
+/// (duplicate files, repeated pieces); an error ends the plan and reaches the compressor.
+pub fn plan_folder(mut entries: Vec<Entry>, threads: usize, plan: &Plan) -> (u64, u64) {
+    let r = plan_rounds(&mut entries, threads, plan);
+    let mut st = plan.st.lock().unwrap();
+    st.done = true;
+    if let Err(e) = &r {
+        st.err = Some((e.kind(), e.to_string()));
+    }
+    plan.cv.notify_all();
+    r.unwrap_or((0, 0))
+}
+
+fn plan_rounds(entries: &mut [Entry], threads: usize, plan: &Plan) -> io::Result<(u64, u64)> {
+    use std::collections::HashMap;
+    use std::collections::hash_map::Entry as Slot;
+    let mut by_size: HashMap<u64, u32> = HashMap::new();
+    for e in entries.iter().filter(|e| !e.dir && e.size > 0) {
+        *by_size.entry(e.size).or_default() += 1;
+    }
+    let est = entries.iter().filter(|e| !e.dir && e.size >= crate::dedup::MIN_FILE).map(|e| e.size).sum();
+    let mut dedup = crate::dedup::Dedup::new(est);
+    // first file (in stream order) per (size, content hash): the original of later copies
+    let mut first: HashMap<(u64, u64), usize> = HashMap::new();
+    let (mut dup_bytes, mut rep_bytes) = (0u64, 0u64);
+    let ext = |e: &Entry| e.rel.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+    let (mut prev_ext, mut prev_big): (Option<String>, bool) = (None, false);
+    let mut a = 0;
+    while a < entries.len() {
+        if plan.st.lock().unwrap().stop {
+            break;
+        }
+        let mut b = a;
+        let mut bytes = 0;
+        while b < entries.len() && b - a < ROUND_ENTRIES && (b == a || bytes < ROUND_BYTES) {
+            bytes += entries[b].size;
+            b += 1;
+        }
+        // files equal to an earlier file
+        let cand: Vec<usize> = (a..b).filter(|&i| !entries[i].dir && entries[i].size > 0 && by_size[&entries[i].size] > 1).collect();
+        let hashes = crate::par::map(&cand, threads, |&i| file_hash(&entries[i].path));
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (&i, h) in cand.iter().zip(hashes) {
+            match first.entry((entries[i].size, h?)) {
+                Slot::Occupied(o) => pairs.push((*o.get(), i)),
+                Slot::Vacant(v) => {
+                    v.insert(i);
+                }
+            }
+        }
+        let same = crate::par::map(&pairs, threads, |&(i, j)| same_bytes(&entries[i].path, &entries[j].path));
+        let mut skipped = 0u64;
+        for (&(i, j), ok) in pairs.iter().zip(same) {
+            if ok? {
+                entries[j].dup = Some(i);
+                dup_bytes += entries[j].size;
+                skipped += entries[j].size;
+            }
+        }
+        // repeated pieces
+        let files: Vec<(usize, &Path, u64)> = (a..b)
+            .filter(|&i| !entries[i].dir && entries[i].dup.is_none() && entries[i].size >= crate::dedup::MIN_FILE)
+            .map(|i| (i, entries[i].path.as_path(), entries[i].size))
+            .collect();
+        if !files.is_empty() {
+            let found = dedup.round(&files, threads)?;
+            let idx: Vec<usize> = files.iter().map(|f| f.0).collect();
+            for (i, segs) in idx.into_iter().zip(found) {
+                if let Some(s) = &segs {
+                    let c: u64 = s.iter().map(|g| if matches!(g, Seg::Copy { .. }) { g.len() } else { 0 }).sum();
+                    rep_bytes += c;
+                    skipped += c;
+                }
+                entries[i].segs = segs;
+            }
+        }
+        // the round's manifest (a side record), then its files' literal bytes
+        let m = std::sync::Arc::new(manifest(entries, a, b));
+        let (mut at, base) = {
+            let st = plan.st.lock().unwrap();
+            (st.decided, st.paths.len())
+        };
+        let side = (at, m);
+        use crate::container::{CUT_FILE, CUT_TYPE};
+        let mut pieces: Vec<(u64, Piece)> = Vec::new();
         let mut cuts = Vec::new();
-        let mut off = head.len() as u64;
-        let mut prev_ext: Option<String> = None;
-        let mut prev_big = false;
-        let mut paths = Vec::with_capacity(files.len());
-        let mut exts = Vec::with_capacity(files.len());
-        for e in &files {
+        let mut paths = Vec::new();
+        for e in entries[a..b].iter().filter(|e| !e.dir && e.dup.is_none()) {
             let x = ext(e);
             let r = stream_ranges(e);
             let size: u64 = r.iter().map(|q| q.1).sum();
@@ -331,61 +442,36 @@ impl PackSource {
                 // they keep blocks of their own, so each gets its own engine
                 let big = size >= BIG_FILE;
                 let alone = x.is_empty() && (big || prev_big);
-                cuts.push((off, alone || prev_ext.as_ref().is_some_and(|p| *p != x)));
+                cuts.push((at, if alone || prev_ext.as_ref().is_some_and(|p| *p != x) { CUT_TYPE } else { CUT_FILE }));
                 // huge programs: blocks follow their sections (smaller files stay whole, so
                 // similar files share blocks)
                 if size >= ELF_SPLIT {
                     for c in elf_cuts(&e.path, &r) {
-                        cuts.push((off + c, true));
+                        cuts.push((at + c, CUT_TYPE));
                     }
                 }
                 prev_ext = Some(x);
                 prev_big = big;
             }
-            let mut at = off;
+            let fi = (base + paths.len()) as u32;
             for &(o, l) in r.iter().filter(|q| q.1 > 0) {
-                exts.push((at, paths.len() as u32, o, l));
+                pieces.push((at, Piece { file: fi, off: o, len: l }));
                 at += l;
             }
-            off += size;
             paths.push(e.path.clone());
         }
-        let total = off;
-        (PackSource { head, paths, ext: exts }, total, cuts)
+        crate::progress::block(skipped);
+        let mut st = plan.st.lock().unwrap();
+        st.pieces.extend(pieces);
+        st.paths.extend(paths);
+        st.cuts.extend(cuts);
+        st.sides.push(side);
+        st.decided = at;
+        plan.cv.notify_all();
+        drop(st);
+        a = b;
     }
-}
-
-impl crate::container::Source for PackSource {
-    fn read_at(&self, mut off: u64, buf: &mut [u8]) -> io::Result<()> {
-        let mut done = 0;
-        if off < self.head.len() as u64 {
-            let h = &self.head[off as usize..];
-            let k = h.len().min(buf.len());
-            buf[..k].copy_from_slice(&h[..k]);
-            done = k;
-            off += k as u64;
-        }
-        let mut open: Option<(u32, File)> = None;
-        let mut k = self.ext.partition_point(|e| e.0 <= off).saturating_sub(1);
-        while done < buf.len() {
-            let &(at, fi, fo, len) = self.ext.get(k).ok_or(io::ErrorKind::UnexpectedEof)?;
-            let inside = off - at;
-            let n = ((len - inside) as usize).min(buf.len() - done);
-            let p = &self.paths[fi as usize];
-            let named = |e: io::Error| {
-                let what = if e.kind() == io::ErrorKind::UnexpectedEof { "the file shrank while being read".to_string() } else { e.to_string() };
-                io::Error::new(e.kind(), format!("{}: {what}", p.display()))
-            };
-            if open.as_ref().is_none_or(|o| o.0 != fi) {
-                open = Some((fi, File::open(p).map_err(named)?));
-            }
-            crate::sys::read_at(&open.as_ref().unwrap().1, &mut buf[done..done + n], fo + inside).map_err(named)?;
-            done += n;
-            off += n as u64;
-            k += 1;
-        }
-        Ok(())
-    }
+    Ok((dup_bytes, rep_bytes))
 }
 
 fn safe_join(root: &Path, rel: &str) -> io::Result<PathBuf> {
@@ -407,27 +493,29 @@ enum Part {
 /// Writer that rebuilds the folder from the decompressed stream.
 pub struct Unpacker {
     root: PathBuf,
-    head: Vec<u8>,
-    need: Option<usize>,
     /// Files in stream order: path, and either its parts or the earlier file it duplicates.
     files: std::collections::VecDeque<(PathBuf, Result<std::collections::VecDeque<Part>, PathBuf>)>,
     cur: Option<(File, std::collections::VecDeque<Part>)>,
     /// Bytes written by copying (duplicate files and repeated pieces; not in the stream).
     copied: u64,
+    /// path and kind of every entry so far (duplicates and copies point back at these)
+    seen: Vec<(PathBuf, u8)>,
+    /// rounds read so far
+    rounds: usize,
 }
 
 impl Unpacker {
     pub fn new(root: &Path) -> Unpacker {
-        Unpacker { root: root.to_path_buf(), head: Vec::new(), need: None, files: Default::default(), cur: None, copied: 0 }
+        Unpacker { root: root.to_path_buf(), files: Default::default(), cur: None, copied: 0, seen: Vec::new(), rounds: 0 }
     }
 
-    fn parse_manifest(&mut self) -> io::Result<()> {
+    fn parse_manifest(&mut self, m: &[u8]) -> io::Result<()> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         fs::create_dir_all(&self.root)?;
-        let mut r = io::Cursor::new(&self.head[8..]);
+        let mut r = io::Cursor::new(m);
         let n = read_varint(&mut r)?;
-        // path and kind of every entry so far (duplicates and copies point back at these)
-        let mut seen: Vec<(PathBuf, u8)> = Vec::new();
+        self.rounds += 1;
+        let seen = &mut self.seen;
         for _ in 0..n {
             let mut k = [0u8];
             r.read_exact(&mut k)?;
@@ -448,7 +536,7 @@ impl Unpacker {
                 }
                 2 => {
                     let i = read_varint(&mut r)? as usize;
-                    self.files.push_back((p.clone(), Err(src(&seen, i)?)));
+                    self.files.push_back((p.clone(), Err(src(seen, i)?)));
                 }
                 3 => {
                     let size = read_varint(&mut r)?;
@@ -471,7 +559,7 @@ impl Unpacker {
                                 }
                                 p.clone()
                             } else {
-                                src(&seen, me.checked_sub(back).ok_or_else(|| bad("bad copy source"))?)?
+                                src(seen, me.checked_sub(back).ok_or_else(|| bad("bad copy source"))?)?
                             };
                             parts.push_back(Part::Copy(from, off, l));
                         }
@@ -535,7 +623,7 @@ impl Unpacker {
 
     /// Ends unpacking; returns the bytes written by copying (not decoded from the stream).
     pub fn finish(mut self) -> io::Result<u64> {
-        if self.need.is_none() {
+        if self.rounds == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "missing folder manifest"));
         }
         self.open_next()?; // creates any remaining empty or copied files
@@ -546,29 +634,17 @@ impl Unpacker {
     }
 }
 
+/// A round's manifest arrives before the round's bytes.
+impl crate::container::Sink for Unpacker {
+    fn side(&mut self, m: &[u8]) -> io::Result<()> {
+        self.parse_manifest(m)
+    }
+}
+
 impl Write for Unpacker {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         let total = buf.len();
         while !buf.is_empty() {
-            if self.need.map_or(true, |n| self.head.len() < n) {
-                let want = match self.need {
-                    None => 8 - self.head.len(),
-                    Some(n) => n - self.head.len(),
-                };
-                let k = want.min(buf.len());
-                self.head.extend_from_slice(&buf[..k]);
-                buf = &buf[k..];
-                if self.need.is_none() && self.head.len() == 8 {
-                    let ml = u64::from_le_bytes(self.head[..8].try_into().unwrap()) as usize;
-                    self.need = Some(8 + ml);
-                }
-                if let Some(n) = self.need {
-                    if self.head.len() == n {
-                        self.parse_manifest()?;
-                    }
-                }
-                continue;
-            }
             self.open_next()?;
             let Some((f, parts)) = &mut self.cur else {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "extra data after last file"));

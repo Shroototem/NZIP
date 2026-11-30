@@ -186,34 +186,43 @@ fn run(a: Args) -> io::Result<()> {
             let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
             let mut out = BufWriter::with_capacity(1 << 20, file);
             let mut dup_bytes = 0u64;
-            let (src, total, flags, cuts): (Box<dyn container::Source>, u64, u8, Vec<(u64, bool)>) = if input.is_dir() {
+            let st = if input.is_dir() {
                 // never pack the archive being written, wherever -o puts it
-                let mut entries = archive::scan(&input, Some(guard.temp_path()))?;
-                dup_bytes = archive::find_dups(&mut entries, opts.threads)?;
-                let rep = archive::find_repeats(&mut entries, opts.threads)?;
+                let entries = archive::scan(&input, Some(guard.temp_path()))?;
+                // the plan grows round by round beside the compressor: packing starts as
+                // soon as the first files are read
+                let total: u64 = entries.iter().map(|e| e.size).sum();
+                let bar = progress::start("compressing", total, a.progress);
+                let plan = archive::Plan::default();
+                let (st, (dups, rep)) = std::thread::scope(|sc| {
+                    let planner = sc.spawn(|| archive::plan_folder(entries, opts.threads, &plan));
+                    let st = container::compress(&plan, total, FLAG_DIR, &mut out, &opts);
+                    if st.is_err() {
+                        plan.stop();
+                    }
+                    (st, planner.join().unwrap_or((0, 0)))
+                });
+                let st = st?;
+                drop(bar);
                 if opts.verbose {
-                    eprintln!(
-                        "  duplicate files: {dup_bytes} bytes; repeated pieces: {rep} bytes (copied, not compressed) [{:.2}s]",
-                        t0.elapsed().as_secs_f64()
-                    );
+                    eprintln!("  duplicate files: {dups} bytes; repeated pieces: {rep} bytes (copied, not compressed)");
                 }
-                dup_bytes += rep;
-                let (r, total, cuts) = archive::PackSource::new(&entries);
-                (Box::new(r), total, FLAG_DIR, cuts)
+                dup_bytes = dups + rep;
+                st
             } else {
                 let f = File::open(&input)?;
                 let total = f.metadata()?.len();
-                (Box::new(f), total, 0, Vec::new())
+                let bar = progress::start("compressing", total, a.progress);
+                let st = container::compress(&container::FileSource(f, total), total, 0, &mut out, &opts)?;
+                drop(bar);
+                st
             };
-            let bar = progress::start("compressing", total, a.progress);
-            let st = container::compress(&*src, total, flags, &mut out, &opts, &cuts)?;
             let ts = Instant::now();
             out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             guard.commit()?;
             if sys::dev_flag("NZ_BT") {
                 eprintln!("sync+commit {:.3}s, done at {:.3}s", ts.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
             }
-            drop(bar);
             let dt = t0.elapsed().as_secs_f64();
             // real input size: duplicate files count although they are stored once
             let in_bytes = st.in_bytes + dup_bytes;
@@ -276,7 +285,7 @@ fn run(a: Args) -> io::Result<()> {
             let data = std::fs::read(&input)?;
             let t0 = Instant::now();
             let mut comp = Vec::new();
-            let st = container::compress(&data, data.len() as u64, 0, &mut comp, &opts, &[])?;
+            let st = container::compress(&data, data.len() as u64, 0, io::Cursor::new(&mut comp), &opts)?;
             let tc = t0.elapsed().as_secs_f64();
             let t1 = Instant::now();
             let mut r = &comp[..];
