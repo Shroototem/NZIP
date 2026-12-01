@@ -1420,7 +1420,6 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
         // every byte of 0..n was written above
         out.set_len(n);
     }
-    let _ = cap;
     crate::pool::give(lits);
     crate::pool::give(d0);
     crate::pool::give(d1);

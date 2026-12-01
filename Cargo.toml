@@ -6,8 +6,7 @@ license = "Apache-2.0"
 description = "Fast lossless compressor: parallel LZ + Huffman, folder dedup, deterministic on every CPU"
 
 [features]
-# dev only: NZ_* / NZIP_* environment switches (tuning, tracing), --bench, the profiler
-# and the (not yet wired in) GPU code.
+# dev only: NZ_* environment switches (tuning, tracing), --bench, the profiler.
 tune = []
 
 [dependencies]

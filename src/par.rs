@@ -101,7 +101,7 @@ fn drain(next: &AtomicUsize, n: usize, helper: bool, mut work: impl FnMut(usize)
     }
 }
 
-/// Helper threads that stay: `map` and `for_chunks` used to spawn their helpers on every
+/// Helper threads that stay: `map` used to spawn their helpers on every
 /// call, hundreds of short-lived threads per GB, each faulting in a fresh stack and buffers
 /// (and unmapping them again) while the other threads waited on the same memory map.
 mod pool {
@@ -255,20 +255,6 @@ fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U +
     out.into_iter().map(|o| o.unwrap()).collect()
 }
 
-/// Run `f(index, chunk)` over mutable chunks in parallel.
-#[allow(dead_code)]
-pub fn for_chunks<T: Send>(chunks: Vec<&mut [T]>, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    with_token(|| {
-        let work: Vec<Mutex<Option<&mut [T]>>> = chunks.into_iter().map(|c| Mutex::new(Some(c))).collect();
-        let next = AtomicUsize::new(0);
-        let n = work.len();
-        let run = |helper: bool| drain(&next, n, helper, |i| f(i, work[i].lock().unwrap().take().unwrap()));
-        let mut h = pool::Helpers::start(&run, threads.clamp(1, n.max(1)) - 1);
-        run(false);
-        h.join();
-    })
-}
-
 /// Runs `f(index, chunk)` over mutable chunks, for work that waits (reads) rather than
 /// computes: up to `threads` at once,
 /// on the parked helper threads, with no CPU tokens (so packing holding every core never
@@ -365,21 +351,3 @@ pub fn pipeline<J: Send, R: Send>(
     r
 }
 
-/// Runs `f` (a wait: a lock, a GPU job) without this thread's CPU token, so another
-/// thread can compute meanwhile; takes a token again before returning.
-#[cfg(feature = "tune")]
-#[allow(dead_code)] // for the GPU code (not wired in yet)
-pub fn idle<R>(f: impl FnOnce() -> R) -> R {
-    give();
-    let r = f();
-    let mut spins = 0u32;
-    while !take() {
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::sleep(std::time::Duration::from_micros(100));
-        }
-    }
-    r
-}

@@ -17,9 +17,7 @@ nzip --info                                   show detected hardware
 | `-T N` | exact thread count (overrides `--cpu`) |
 | `--priority P` | `low` (default), `idle` or `normal`: how much nzip yields to other programs |
 | `--ram PCT` | share of free RAM to use (default 99) |
-| `-m SIZE` | exact memory budget, e.g. `8G` (overrides `--ram`) |
 | `--disk PCT` | share of the output disk's busy time to use (default 99): writes pause while the disk is busier (for at most 100 − PCT % of the time), and on Linux written data goes to the disk in a steady stream instead of piling up in RAM, so the desktop does not stutter |
-| `-b SIZE` | block size (default 4M) |
 | `-p` | progress bar |
 | `-f`, `-v` | overwrite output, verbose (per-block info, peak RAM) |
 
@@ -46,7 +44,7 @@ folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + 
 
 ## Correct on every machine
 
-* Output depends only on the data and the options, never on the thread count or timing.
+* Output depends only on the data, never on the thread count or timing.
 * Every block carries a CRC-32; a corrupt archive is reported, never unpacked silently.
 * About 3x the block size of RAM per block in flight; with less RAM fewer blocks run at
   once and the bytes are the same.
@@ -74,12 +72,9 @@ to take 1 GB of new file data. Details in [bench/nzip-vs-7z.md](bench/nzip-vs-7z
 
 ```
 cargo build --release                                       # Linux release: target/release/nzip
-cargo build --release --features tune --target-dir target/tune  # Linux dev build: NZ_* tuning switches, --bench, profiler, GPU code
+cargo build --release --features tune --target-dir target/tune  # Linux dev build: NZ_* tuning switches, --bench, profiler
 scripts/build-windows.sh                                    # Windows: target/windows/x86_64-pc-windows-gnullvm/release/nzip.exe
-scripts/build-ptx.sh                                        # only after editing gpu/sa.cu (needs nvcc)
 cargo test --release                                        # unit tests
 ```
 
-No dependencies beyond the Rust standard library. nzip runs on the CPU only; the old GPU
-code (CUDA driver loaded at run time, kernels in `gpu/sa.cu`) is built in dev builds only
-and is not used.
+No dependencies beyond the Rust standard library. nzip runs on the CPU only.

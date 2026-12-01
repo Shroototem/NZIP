@@ -32,7 +32,6 @@ const MAX_SIDE: usize = 1 << 30;
 
 pub struct Options {
     pub threads: usize,
-    pub block_size: Option<usize>,
     pub verbose: bool,
 }
 
@@ -228,7 +227,7 @@ impl Source for FileSource {
 
 /// Compresses `input` into `out`; the header gets the stream length at the end.
 pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: W, o: &Options) -> io::Result<Stats> {
-    let bs = o.block_size.unwrap_or(BLOCK_SIZE).max(1);
+    let bs = BLOCK_SIZE;
     let threads = o.threads.max(1);
     // blocks in flight: limited by free RAM
     let workers = fit_threads(threads, block_mem(bs));

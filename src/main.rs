@@ -5,9 +5,6 @@ mod codec;
 mod container;
 mod dedup;
 mod disk;
-// GPU kernels: not used by the compressor yet, built in dev (tune) builds only
-#[cfg(feature = "tune")]
-mod gpu;
 mod lz;
 mod outfile;
 mod par;
@@ -15,11 +12,7 @@ mod pool;
 #[cfg(feature = "tune")]
 mod prof;
 mod progress;
-#[cfg(feature = "tune")]
-mod sais;
 mod sys;
-#[cfg(feature = "tune")]
-mod zlib;
 
 use container::{FLAG_DIR, Options};
 use std::fs::File;
@@ -41,13 +34,11 @@ OPTIONS:
                 keeps a core)
   -T N          exact number of threads (overrides --cpu)
   -p            show a progress bar
-  -b SIZE       block size, e.g. 8M (default 4M)
   --priority P  low (default), idle or normal: how much nzip yields the CPU and
                 disk to other programs; low keeps the desktop responsive and costs
                 nothing on an idle machine
   --ram PCT     share of free RAM to use, 1-100 (default 99); fewer blocks run at once
                 when it is low
-  -m SIZE       exact memory budget, e.g. 4G (overrides --ram)
   --disk PCT    share of the output disk's time to use, 1-100 (default 99); nzip
                 pauses its writes while the disk is busier, so other programs'
                 disk access gets through, for at most (100 - PCT)% of the time
@@ -61,20 +52,9 @@ struct Args {
     output: Option<PathBuf>,
     threads: usize,
     progress: bool,
-    block: Option<usize>,
     force: bool,
     verbose: bool,
     priority: sys::Priority,
-}
-
-fn parse_size(s: &str) -> Option<usize> {
-    let (num, mul) = match s.chars().last()? {
-        'k' | 'K' => (&s[..s.len() - 1], 1usize << 10),
-        'm' | 'M' => (&s[..s.len() - 1], 1 << 20),
-        'g' | 'G' => (&s[..s.len() - 1], 1 << 30),
-        _ => (s, 1),
-    };
-    num.parse::<usize>().ok().map(|n| n * mul)
 }
 
 fn parse() -> Result<Args, String> {
@@ -85,7 +65,6 @@ fn parse() -> Result<Args, String> {
         output: None,
         threads: 0,
         progress: false,
-        block: None,
         force: false,
         verbose: false,
         priority: sys::Priority::Low,
@@ -112,11 +91,6 @@ fn parse() -> Result<Args, String> {
                 let p: usize = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--cpu needs a percentage 1-100")?;
                 cpu_pct = p;
             }
-            #[cfg(feature = "tune")]
-            "--gpu" => {
-                let p: u64 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| *p <= 100).ok_or("--gpu needs a percentage 0-100")?;
-                gpu::set_share(p);
-            }
             "--priority" => {
                 a.priority = match it.next().as_deref() {
                     Some("low") => sys::Priority::Low,
@@ -135,15 +109,8 @@ fn parse() -> Result<Args, String> {
             }
             "-p" | "--progress" => a.progress = true,
             "-T" => a.threads = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?,
-            "-b" => a.block = Some(it.next().as_deref().and_then(parse_size).filter(|&n| n > 0).ok_or("-b needs a size")?),
-            "-m" => {
-                let m = it.next().as_deref().and_then(parse_size).filter(|&n| n > 0).ok_or("-m needs a size")?;
-                sys::set_mem_limit(m as u64);
-            }
             "-f" => a.force = true,
             "-v" => a.verbose = true,
-            // the only mode (kept so older command lines still work)
-            "--fast" => {}
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
             _ => a.input = Some(x.into()),
         }
@@ -169,7 +136,7 @@ fn check_len(n: u64, total: u64) -> io::Result<()> {
 }
 
 fn run(a: Args) -> io::Result<()> {
-    let opts = Options { threads: a.threads, block_size: a.block, verbose: a.verbose };
+    let opts = Options { threads: a.threads, verbose: a.verbose };
     let need_input = || a.input.clone().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing input"));
     match a.cmd.as_str() {
         "c" | "compress" => {
@@ -312,8 +279,6 @@ fn run(a: Args) -> io::Result<()> {
             println!("logical CPUs : {}", sys::cpus());
             println!("RAM          : {:.1} GB total, {:.1} GB free, budget {:.1} GB", sys::total_ram() as f64 / 1e9, sys::free_ram() as f64 / 1e9, sys::mem_budget() as f64 / 1e9);
             println!("CRC-32       : {}", if codec::has_clmul() { "carry-less multiply (fast)" } else { "table (portable)" });
-            #[cfg(feature = "tune")]
-            println!("GPU          : {}", gpu::describe());
         }
         _ => {
             eprint!("{USAGE}");

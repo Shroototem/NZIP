@@ -49,13 +49,6 @@ pub fn no_throttle() {
     }
 }
 
-static MEM_LIMIT: AtomicU64 = AtomicU64::new(0);
-
-/// Sets the memory budget (the -m option).
-pub fn set_mem_limit(bytes: u64) {
-    MEM_LIMIT.store(bytes, Ordering::Relaxed);
-}
-
 /// Total physical RAM (or the container's limit, if lower).
 pub fn total_ram() -> u64 {
     imp::total_ram().unwrap_or(4 << 30)
@@ -73,15 +66,11 @@ pub fn free_ram() -> u64 {
     imp::free_ram().unwrap_or_else(total_ram).min(total_ram())
 }
 
-/// Bytes nzip may plan to use: the -m value, else the --ram share (default 99%) of the RAM
-/// free at start. Block sizes and the number of blocks in flight stay inside it, in both
+/// Bytes nzip may plan to use: the --ram share (default 99%) of the RAM free at start. Block sizes and the number of blocks in flight stay inside it, in both
 /// directions.
 pub fn mem_budget() -> u64 {
     static FREE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    match MEM_LIMIT.load(Ordering::Relaxed) {
-        0 => (*FREE.get_or_init(free_ram) / 100 * RAM_PCT.load(Ordering::Relaxed)).max(256 << 20),
-        m => m,
-    }
+    (*FREE.get_or_init(free_ram) / 100 * RAM_PCT.load(Ordering::Relaxed)).max(256 << 20)
 }
 
 #[cfg(target_os = "linux")]
