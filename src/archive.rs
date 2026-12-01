@@ -1150,8 +1150,20 @@ struct Job {
 }
 
 impl Job {
+    /// The writing it takes: picks the least busy writer.
     fn cost(&self) -> u64 {
         self.list.iter().map(|p| p.len() as u64).sum::<u64>() + MAKE_COST
+    }
+
+    /// What it counts against the queue cap: decoded bytes it holds in memory. Bytes copied
+    /// from files already written hold no memory and count a sixteenth: counted in full, one
+    /// big file made of copies filled the queue for its writer while the other writers had
+    /// nothing to do.
+    fn held(&self) -> u64 {
+        self.list.iter().map(|p| match p {
+            WPiece::Mem(_, _, l) => *l as u64,
+            WPiece::File(_, _, l) => *l as u64 / 16,
+        }).sum::<u64>() + MAKE_COST
     }
 }
 
@@ -1279,7 +1291,7 @@ impl Worker {
 struct Shared {
     /// cost of the writes queued on each writer
     load: Vec<std::sync::atomic::AtomicU64>,
-    /// cost of all queued writes; the sender waits while it is over the cap
+    /// what all queued writes hold (`Job::held`); the sender waits while it is over the cap
     flight: Mutex<u64>,
     room: std::sync::Condvar,
     err: Mutex<Option<io::Error>>,
@@ -1291,7 +1303,7 @@ struct Shared {
 struct Writers {
     tx: Vec<mpsc::Sender<Job>>,
     sh: Arc<Shared>,
-    /// most queued cost before `send` waits
+    /// most held by queued writes before `send` waits
     cap: u64,
     /// where the search for an idle writer starts (spreads small files)
     next: std::cell::Cell<usize>,
@@ -1317,7 +1329,7 @@ impl Writers {
                 std::thread::Builder::new().name("nz-unpack".into()).spawn(move || {
                     let mut me = Worker { back: Vec::new(), gather: Vec::new(), readers: Vec::new(), behind: crate::disk::Behind::new(crate::disk::IN_FLIGHT / n as u64) };
                     while let Ok(job) = rx.recv() {
-                        let cost = job.cost();
+                        let (cost, held) = (job.cost(), job.held());
                         if sh.err.lock().unwrap().is_none()
                             && let Err(e) = me.run(&job)
                         {
@@ -1327,7 +1339,7 @@ impl Writers {
                         drop(job);
                         pending.fetch_sub(1, Ordering::Release);
                         sh.load[i].fetch_sub(cost, Ordering::Relaxed);
-                        *sh.flight.lock().unwrap() -= cost;
+                        *sh.flight.lock().unwrap() -= held;
                         sh.room.notify_one();
                     }
                 })
@@ -1354,12 +1366,12 @@ impl Writers {
 
     /// Queues `job` on writer `w`, first waiting while too much is queued.
     fn send(&self, w: usize, job: Job) -> io::Result<()> {
-        let cost = job.cost();
+        let (cost, held) = (job.cost(), job.held());
         let mut f = self.sh.flight.lock().unwrap();
-        while *f > 0 && *f + cost > self.cap {
+        while *f > 0 && *f + held > self.cap {
             f = self.sh.room.wait(f).unwrap();
         }
-        *f += cost;
+        *f += held;
         drop(f);
         self.sh.load[w].fetch_add(cost, Ordering::Relaxed);
         job.pending.fetch_add(1, Ordering::Relaxed);

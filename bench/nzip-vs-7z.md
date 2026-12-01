@@ -17,6 +17,24 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-12-01 writer queue counts held memory (extraction)
+
+Counters in a recorded `-d` of the full lodestone archive (107.3 GB): the thread handing
+decoded data to the writers waited for queue room 150 of 188 s while the 5 writers sat idle
+388 thread-seconds. The queue cap (256 MB here) counted bytes copied from files already
+written, which hold no memory, so a big file made of copies (debug .rlib files) filled the
+queue for one writer. Copies now count a sixteenth against the cap; picking the least busy
+writer still counts their full work.
+
+Full lodestone `-d` to the SATA SSD (one recorded run each): 188.5 s -> 175.9 s (-6.7%,
+610 MB/s). The .rlib stretch went from 38-68% disk busy to 90-96%. The 11 small sets have no
+big files made of copies and are within noise. rlib, incr, exe, rmeta and obj were compared
+with `diff -r`: identical.
+
+Left: a stretch of small .o files copying from files whose writes are still queued on
+another writer (about 20 s, disk 57-67% busy). Sending such files to their source's writer
+was tried: exe -19% but obj +18%, rmeta +21% (files pile up on one writer); not kept.
+
 ## 2026-12-01 shared writeback budget (extraction)
 
 A recorded `-d` of the full lodestone archive (185 s, 579 MB/s) had the SSD fully busy only
