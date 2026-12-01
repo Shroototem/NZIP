@@ -17,6 +17,32 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-12-01 faster LZ coding (archive version 15, output byte-identical)
+
+The parser now builds the literal streams and every symbol count as it emits each match,
+so the coder's separate passes (literal split, symbol counting) are gone. The bit writer
+stores 64 bits at a time with up to four codes per store, the Huffman tables are flat, and
+length-limited code lengths are counted without walking the package tree. Every archive is
+byte-identical to 0c0dda4. Median of 5 interleaved runs vs 0c0dda4; `-t` timings are
+unchanged (the decoder was not touched).
+
+| Set | Size | Compress before | Compress now | Change |
+|---|---:|---:|---:|---:|
+| obj | 77,185,817 | 0.632 s | 0.609 s | -3.5% |
+| incr | 342,329,056 | 0.809 s | 0.765 s | -5.5% |
+| exe | 198,559,960 | 0.795 s | 0.763 s | -4.0% |
+| jar | 479,051,580 | 0.666 s | 0.612 s | -8.1% |
+| ar | 108,295,531 | 0.568 s | 0.535 s | -5.8% |
+| exebig | 237,471,284 | 0.973 s | 0.922 s | -5.2% |
+| media | 743,799,279 | 0.930 s | 0.856 s | -7.9% |
+| rlib | 194,105,094 | 0.699 s | 0.671 s | -4.0% |
+| rmeta | 272,414,936 | 0.801 s | 0.757 s | -5.5% |
+| so | 178,064,993 | 0.706 s | 0.689 s | -2.5% |
+| text | 28,017,524 | 0.478 s | 0.473 s | -1.1% |
+
+LZ CPU on exe went from 11.6 to about 10.3 CPU-s; what is left is mostly match finding,
+which waits on memory.
+
 ## 2026-11-30 size round 5 (archive version 15, format unchanged)
 
 Dedup no longer drops short copies of low-entropy bytes (the `worth` rule was made for
