@@ -86,42 +86,100 @@ impl Handle for std::sync::Arc<File> {
 /// Most writes a writer keeps track of (each holds its file open).
 const MAX_ENTRIES: usize = 64;
 
-/// Writes a writer has handed to the disk and not yet waited for, oldest first.
-pub struct Behind<T> {
-    q: std::collections::VecDeque<(T, u64, u64)>,
-    bytes: u64,
+/// Bytes a writer has written and not yet seen on the disk (or let go of), and a signal
+/// for the writer when that drops.
+type Count = std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>;
+
+/// A writer's writes on their way to the disk, at most `cap` bytes. The calls that hand
+/// them to the disk are made by a helper thread: on some file systems (btrfs with
+/// compression) starting writeback takes as long as the write itself, and the writer
+/// should not wait for it. The helper starts when the first write needs it.
+pub struct Behind<T: Handle + Send + 'static> {
     cap: u64,
+    count: Count,
+    tx: Option<std::sync::mpsc::Sender<(T, u64, u64)>>,
+    helper: Option<std::thread::JoinHandle<()>>,
 }
 
-impl<T: Handle> Behind<T> {
+impl<T: Handle + Send + 'static> Behind<T> {
     /// `cap`: this writer's share of `IN_FLIGHT`.
     pub fn new(cap: u64) -> Behind<T> {
-        Behind { q: Default::default(), bytes: 0, cap: cap.max(8 << 20) }
+        Behind { cap: cap.max(8 << 20), count: Default::default(), tx: None, helper: None }
     }
 
-    /// Records a write of [off, off + len) to `f` (already made): starts it on its way,
-    /// then waits for the oldest ones while more than the cap is on its way.
+    /// Records a write of [off, off + len) to `f` (already made): has it started on its
+    /// way, then waits while more than the cap is on its way.
     pub fn wrote(&mut self, f: T, off: u64, len: u64) {
         if len == 0 || !REAL.load(Ordering::Relaxed) {
             return;
         }
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (count, cap) = (self.count.clone(), self.cap);
+            let h = std::thread::Builder::new().name("nz-flush".into()).spawn(move || flush(rx, cap, count));
+            match h {
+                Ok(h) => (self.tx, self.helper) = (Some(tx), Some(h)),
+                // no thread: start it here
+                Err(_) => return start(f.file(), off, len),
+            }
+        }
+        let (m, cv) = &*self.count;
+        *m.lock().unwrap() += len;
+        if self.tx.as_ref().is_some_and(|tx| tx.send((f, off, len)).is_err()) {
+            *m.lock().unwrap() -= len;
+            return;
+        }
+        let mut n = m.lock().unwrap();
+        while *n > self.cap {
+            n = cv.wait(n).unwrap();
+        }
+    }
+
+    /// Lets the helper start what is left and end (it lets go of every file).
+    pub fn finish(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.helper.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl<T: Handle + Send + 'static> Drop for Behind<T> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// The helper: starts each write on its way, and waits for the oldest while more than
+/// `cap` bytes are on their way.
+fn flush<T: Handle>(rx: std::sync::mpsc::Receiver<(T, u64, u64)>, cap: u64, count: Count) {
+    let mut q: std::collections::VecDeque<(T, u64, u64)> = Default::default();
+    let mut bytes = 0;
+    let done = |l: u64| {
+        let (m, cv) = &*count;
+        *m.lock().unwrap() -= l;
+        cv.notify_one();
+    };
+    while let Ok((f, off, len)) = rx.recv() {
         start(f.file(), off, len);
         // a write right after the previous one of the same file extends its entry
-        match self.q.back_mut() {
+        match q.back_mut() {
             Some((g, o, l)) if std::ptr::eq(g.file(), f.file()) && *o + *l == off => *l += len,
-            _ => self.q.push_back((f, off, len)),
+            _ => q.push_back((f, off, len)),
         }
-        self.bytes += len;
+        bytes += len;
         // many small files: let go of the oldest (already on their way) so their files
         // close; waiting matters only for the bytes
-        while self.q.len() > MAX_ENTRIES {
-            let Some((_, _, l)) = self.q.pop_front() else { break };
-            self.bytes -= l;
+        while q.len() > MAX_ENTRIES {
+            let Some((_, _, l)) = q.pop_front() else { break };
+            bytes -= l;
+            done(l);
         }
-        while self.bytes > self.cap {
-            let Some((g, o, l)) = self.q.pop_front() else { break };
+        while bytes > cap {
+            let Some((g, o, l)) = q.pop_front() else { break };
             wait(g.file(), o, l);
-            self.bytes -= l;
+            bytes -= l;
+            done(l);
         }
     }
 }
@@ -243,7 +301,7 @@ impl Paced {
 
     /// The file back (the caller syncs it).
     pub fn into_inner(mut self) -> File {
-        self.behind.q.clear();
+        self.behind.finish();
         std::sync::Arc::try_unwrap(self.f).expect("no other holders of the archive file")
     }
 }

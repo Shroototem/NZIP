@@ -145,7 +145,15 @@ pub trait Source: Sync {
     fn sides(&self, _from: usize) -> Vec<(u64, std::sync::Arc<Vec<u8>>)> {
         Vec::new()
     }
+    /// The bytes at `off` where they already sit in memory in one piece (a folder round's
+    /// bytes), so the block is packed from there without a copy; None: use `read_at`.
+    fn slice(&self, _off: u64, _len: usize) -> Option<Held> {
+        None
+    }
 }
+
+/// Bytes kept in memory by a `Source` (see `Source::slice`).
+pub type Held = Box<dyn std::ops::Deref<Target = [u8]> + Send + Sync>;
 
 /// Where `decompress` writes: the stream, and side records (folder manifests).
 pub trait Sink: Write {
@@ -249,7 +257,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Packed)>(ahead);
     let stm = &mut st;
     std::thread::scope(|sc| {
-        let writer = sc.spawn(move || -> io::Result<()> {
+        let writer = std::thread::Builder::new().name("nz-write".into()).spawn_scoped(sc, move || -> io::Result<()> {
             let put = |out: &mut W, p: &Packed| -> io::Result<u64> {
                 let mut h = Vec::with_capacity(24);
                 h.push(p.kind);
@@ -335,6 +343,11 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
             |(at, want): (u64, usize)| -> io::Result<(u64, Packed)> {
                 // one read buffer per thread, reused: a fresh one is faulted in page by page
                 thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+                if let Some(b) = input.slice(at, want) {
+                    let p = pack_block(&b, threads);
+                    crate::progress::block(want as u64);
+                    return Ok((at, p));
+                }
                 BUF.with(|buf| {
                     let mut b = buf.borrow_mut();
                     b.resize(want, 0);
@@ -351,7 +364,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
             |p: io::Result<(u64, Packed)>| tx.send(p?).map_err(|_| io::Error::other("writer stopped")),
         );
         drop(tx);
-        let w = writer.join().unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
+        let w = writer.expect("spawn").join().unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
         // a writer error explains a "writer stopped" from the pipeline
         w.and(r)
     })?;

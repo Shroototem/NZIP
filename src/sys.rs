@@ -284,6 +284,43 @@ pub fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<(
 
 /// Asks the kernel to start reading bytes [off, off + len) of `f` into the page cache in
 /// the background (Linux; elsewhere nothing).
+/// Reads `buf.len()` bytes at `off` like `read_at`; true if they were all in memory already
+/// (Linux: a read that may not wait for the disk first). The planner uses this to tell
+/// whether the read-ahead keeps far enough ahead.
+pub fn read_at_cached(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct IoVec {
+            base: *mut u8,
+            len: usize,
+        }
+        unsafe extern "C" {
+            fn preadv2(fd: i32, iov: *const IoVec, n: i32, off: i64, flags: i32) -> isize;
+        }
+        const RWF_NOWAIT: i32 = 8;
+        let v = IoVec { base: buf.as_mut_ptr(), len: buf.len() };
+        // safety: one iovec over `buf`, which outlives the call
+        let n = unsafe { preadv2(f.as_raw_fd(), &v, 1, off as i64, RWF_NOWAIT) };
+        // EAGAIN (or a short read): not all in memory; any other error (no such reads on
+        // this file system, for one) says nothing, so the read just happens
+        const EAGAIN: i32 = 11;
+        let got = if n > 0 { n as usize } else { 0 };
+        if got == buf.len() {
+            return Ok(true);
+        }
+        let missed = n > 0 || std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN);
+        read_at(f, &mut buf[got..], off + got as u64)?;
+        Ok(!missed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_at(f, buf, off)?;
+        Ok(true)
+    }
+}
+
 pub fn will_need(f: &std::fs::File, off: u64, len: u64) {
     #[cfg(target_os = "linux")]
     {

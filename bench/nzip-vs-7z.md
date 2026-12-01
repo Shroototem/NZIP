@@ -17,6 +17,47 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-12-01 round memory, overlapped planning, faster extraction to disk (archive version 16, format unchanged)
+
+From one recorded run of the full ~100 GB lodestone folder (disk and CPU every 100 ms):
+- every round is read once into memory (8 IO threads, no CPU tokens) and the block workers
+  pack from that memory (no second read from the page cache); it is freed as soon as its
+  last bytes are packed, held up to an eighth of the RAM budget;
+- a loader thread reads, finds duplicates in and chunks the next round while the planner
+  looks up and checks the current one;
+- read-ahead takes 8 MB pieces in stream order and stays within the round being read until
+  that round is in memory, then runs ahead (256 MB, doubling up to an eighth of the RAM
+  budget while the loader still finds bytes missing although the read-ahead was waiting);
+- the dedup lookup builds its keys and shards in one pass, and the folder scan is parallel;
+- extraction: the bounded-writeback calls (`sync_file_range`) moved from the writer threads
+  to one helper thread per writer. On btrfs with compression, starting writeback took as long
+  as the write itself (exebig: 1.14 s of the writer's 1.79 s). Same bound: 128 MB on its way
+  at most (peak dirty + writeback during exebig: 24 MB before, 39 MB now; 1.3 GB without
+  bounded writeback).
+
+Same or smaller output on every set (text -0.23%). Medians vs dc7d8d4 (version 16): cold = 3
+interleaved runs with file pages evicted, warm = 5 interleaved runs, `-d` = 3 interleaved runs
+extracting to the SATA SSD (btrfs zstd:3). All sets pass `-t`; obj, jar and exebig were also
+compressed and extracted on the SSD and compared with `diff -r`.
+
+| Set | Size before | Size now | Cold | Warm | `-d` to SSD before | `-d` now | `-d` change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| obj | 77,185,817 | 77,185,817 | -3.2% | -7.4% | 0.772 s | 0.697 s | -9.7% |
+| jar | 479,051,580 | 479,044,830 | -5.3% | -5.3% | 2.070 s | 1.979 s | -4.4% |
+| exe | 198,482,241 | 198,482,241 | +0.8% | +1.1% | 1.845 s | 1.458 s | -21.0% |
+| text | 28,017,524 | 27,951,794 | -35.9% | -40.6% | 0.829 s | 0.662 s | -20.1% |
+| exebig | 237,471,825 | 237,471,825 | -6.8% | -6.5% | 1.873 s | 1.188 s | -36.6% |
+| media | 743,799,352 | 743,791,761 | -1.8% | -5.1% | 2.057 s | 1.996 s | -3.0% |
+| so | 177,905,294 | 177,905,294 | -5.5% | -9.4% | 1.032 s | 0.914 s | -11.4% |
+| incr | 342,329,878 | 342,329,878 | -5.1% | -1.2% | 2.041 s | 1.607 s | -21.3% |
+| rlib | 194,105,094 | 194,105,094 | -4.6% | -4.4% | 1.004 s | 1.000 s | -0.4% |
+| rmeta | 272,414,936 | 272,413,962 | -11.0% | -2.3% | 1.169 s | 1.114 s | -4.7% |
+| ar | 108,295,531 | 108,295,531 | -8.3% | +0.5% | 1.493 s | 1.238 s | -17.1% |
+
+jar, media and incr now keep the SATA SSD 100% busy while extracting (~520 MB/s written), so
+they are at the disk's limit. `-t` (no files written) and `-d` to tmpfs did not change: the
+decoder takes 0.05-0.21 s per set, so extracting to a real disk is all disk time.
+
 ## 2026-12-01 disk read-ahead and huge-file parts (archive version 16)
 
 Every file byte was already read from disk once (the second read, by the block workers,

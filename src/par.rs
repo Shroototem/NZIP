@@ -101,6 +101,117 @@ fn drain(next: &AtomicUsize, n: usize, helper: bool, mut work: impl FnMut(usize)
     }
 }
 
+/// Helper threads that stay: `map` and `for_chunks` used to spawn their helpers on every
+/// call, hundreds of short-lived threads per GB, each faulting in a fresh stack and buffers
+/// (and unmapping them again) while the other threads waited on the same memory map.
+mod pool {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    /// A helper's work: `run(true)`, then a count down of `left`, the caller's helpers not
+    /// yet finished (the caller waits for zero before its stack frame goes away).
+    struct Task {
+        run: *const (dyn Fn(bool) + Sync),
+        left: *const Left,
+    }
+    // safety: the pointees are Sync and outlive the task (see `Helpers::join`)
+    unsafe impl Send for Task {}
+
+    pub struct Left {
+        n: AtomicUsize,
+        caller: std::thread::Thread,
+    }
+
+    struct Queue {
+        tasks: VecDeque<Task>,
+        idle: usize,
+    }
+
+    static Q: Mutex<Queue> = Mutex::new(Queue { tasks: VecDeque::new(), idle: 0 });
+    static CV: Condvar = Condvar::new();
+
+    fn worker() {
+        let mut q = Q.lock().unwrap();
+        loop {
+            if let Some(t) = q.tasks.pop_front() {
+                drop(q);
+                // counts the helper done even if the work panics (tests unwind), so the
+                // caller never waits forever
+                struct Done(*const Left);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        // safety: the caller waits in `join` until `left` reaches zero
+                        let left = unsafe { &*self.0 };
+                        let caller = left.caller.clone();
+                        if left.n.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            caller.unpark();
+                        }
+                    }
+                }
+                let _done = Done(t.left);
+                // safety: as above, the work outlives this call
+                unsafe { (*t.run)(true) };
+                drop(_done);
+                q = Q.lock().unwrap();
+            } else {
+                q.idle += 1;
+                q = CV.wait(q).unwrap();
+                q.idle -= 1;
+            }
+        }
+    }
+
+    /// Helpers of one call, joined before the borrowed work goes away.
+    pub struct Helpers {
+        left: Box<Left>,
+    }
+
+    impl Helpers {
+        /// Queues `k` helpers running `run(true)` (more threads are started when too few
+        /// are idle).
+        pub fn start(run: &(dyn Fn(bool) + Sync), k: usize) -> Helpers {
+            let left = Box::new(Left { n: AtomicUsize::new(k), caller: std::thread::current() });
+            // safety: erasing the lifetime; `join` (also run on drop) outlives every use
+            let run: *const (dyn Fn(bool) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(bool) + Sync), &'static (dyn Fn(bool) + Sync)>(run) };
+            let mut q = Q.lock().unwrap();
+            for _ in 0..k {
+                q.tasks.push_back(Task { run, left: &*left });
+            }
+            let spawn = q.tasks.len().saturating_sub(q.idle);
+            drop(q);
+            for _ in 0..spawn {
+                let _ = std::thread::Builder::new().name("nz-pool".into()).spawn(worker);
+            }
+            CV.notify_all();
+            Helpers { left }
+        }
+
+        /// Waits for the helpers; those not started yet are taken back (the caller only
+        /// joins once the work is all handed out, so they would find none).
+        pub fn join(&mut self) {
+            let me: *const Left = &*self.left;
+            let mut q = Q.lock().unwrap();
+            let before = q.tasks.len();
+            q.tasks.retain(|t| !std::ptr::eq(t.left, me));
+            let gone = before - q.tasks.len();
+            drop(q);
+            if gone > 0 {
+                self.left.n.fetch_sub(gone, Ordering::AcqRel);
+            }
+            while self.left.n.load(Ordering::Acquire) > 0 {
+                std::thread::park();
+            }
+        }
+    }
+
+    impl Drop for Helpers {
+        fn drop(&mut self) {
+            self.join();
+        }
+    }
+}
+
 /// Run `f` over `items` on up to `threads` threads; results in input order.
 pub fn map<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     with_token(|| map_held(items, threads, f))
@@ -125,10 +236,8 @@ fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U +
         })
     };
     let mut lent = false;
-    std::thread::scope(|s| {
-        for _ in 1..threads.min(n) {
-            s.spawn(|| run(true));
-        }
+    {
+        let mut h = pool::Helpers::start(&run, threads.min(n) - 1);
         run(false);
         // helpers still busy: lend this core while waiting for them
         if fin.load(Ordering::Acquire) < n {
@@ -136,7 +245,8 @@ fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U +
             set_held(false);
             lent = true;
         }
-    });
+        h.join();
+    }
     if lent {
         wait_token();
         set_held(true);
@@ -146,21 +256,31 @@ fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U +
 }
 
 /// Run `f(index, chunk)` over mutable chunks in parallel.
+#[allow(dead_code)]
 pub fn for_chunks<T: Send>(chunks: Vec<&mut [T]>, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    with_token(|| for_chunks_held(chunks, threads, f))
+    with_token(|| {
+        let work: Vec<Mutex<Option<&mut [T]>>> = chunks.into_iter().map(|c| Mutex::new(Some(c))).collect();
+        let next = AtomicUsize::new(0);
+        let n = work.len();
+        let run = |helper: bool| drain(&next, n, helper, |i| f(i, work[i].lock().unwrap().take().unwrap()));
+        let mut h = pool::Helpers::start(&run, threads.clamp(1, n.max(1)) - 1);
+        run(false);
+        h.join();
+    })
 }
 
-fn for_chunks_held<T: Send>(chunks: Vec<&mut [T]>, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+/// Runs `f(index, chunk)` over mutable chunks, for work that waits (reads) rather than
+/// computes: up to `threads` at once,
+/// on the parked helper threads, with no CPU tokens (so packing holding every core never
+/// leaves the disk with one read at a time).
+pub fn for_chunks_io<T: Send>(chunks: Vec<&mut [T]>, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let work: Vec<Mutex<Option<&mut [T]>>> = chunks.into_iter().map(|c| Mutex::new(Some(c))).collect();
     let next = AtomicUsize::new(0);
     let n = work.len();
-    let run = |helper: bool| drain(&next, n, helper, |i| f(i, work[i].lock().unwrap().take().unwrap()));
-    std::thread::scope(|s| {
-        for _ in 1..threads.clamp(1, n.max(1)) {
-            s.spawn(|| run(true));
-        }
-        run(false);
-    });
+    let run = |_helper: bool| drain(&next, n, false, |i| f(i, work[i].lock().unwrap().take().unwrap()));
+    let mut h = pool::Helpers::start(&run, threads.clamp(1, n.max(1)) - 1);
+    run(false);
+    h.join();
 }
 
 /// Ordered pipeline: `next` yields jobs (None = no more); up to `workers` jobs run at
@@ -187,7 +307,7 @@ pub fn pipeline<J: Send, R: Send>(
         for _ in 0..workers {
             let res_tx = res_tx.clone();
             let (job_rx, work) = (&job_rx, &work);
-            s.spawn(move || {
+            std::thread::Builder::new().name("nz-work".into()).spawn_scoped(s, move || {
                 loop {
                     let job = job_rx.lock().unwrap().recv();
                     let Ok((i, j)) = job else { break };
@@ -206,7 +326,7 @@ pub fn pipeline<J: Send, R: Send>(
                         break;
                     }
                 }
-            });
+            }).expect("spawn");
         }
         drop(res_tx);
         let mut sent = 0usize;

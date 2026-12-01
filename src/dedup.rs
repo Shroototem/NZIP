@@ -180,112 +180,109 @@ fn gear_cands(b: &[u8], from: usize, bits: u32, base: u64, out: &mut Vec<u64>) {
 
 /// Bytes per chunking job: small enough that a slice stays in cache from reading to
 /// hashing to keying.
-const SLICE: u64 = 4 << 20;
+pub const SLICE: u64 = 4 << 20;
 
 /// One slice's chunks, found as if a chunk began at the slice start: (start, key, len),
 /// and the candidate positions (see `chunk_round`).
-struct SliceChunks {
+pub struct SliceChunks {
     starts: Vec<u64>,
     keys: Vec<(u64, u32)>,
     cands: Vec<u64>,
 }
 
-/// `chunk_file` for every file of a round at once, with the same chunks. A boundary
-/// depends only on the 64 bytes before it (the gear hash forgets older bytes) and on the
-/// minimum / maximum chunk length since the previous boundary. So every slice of every
-/// file is read, hashed and keyed in one pass on its own thread, as if a chunk started
-/// at the slice start; joining the slices in order, the real chain soon lands on one of
-/// the slice's boundaries, and from there on the slice's chunks are the real ones (the
-/// few before are keyed again).
-fn chunk_round(round: &[(usize, &Path, u64, u64)], threads: usize) -> Vec<io::Result<Vec<(u64, u32)>>> {
+/// The bytes [b0, b1) of a file of `size` bytes that `chunk_slice` needs for slice [s, e).
+pub fn slice_window(s: u64, e: u64, size: u64) -> (u64, u64) {
+    let max_chunk = 1u64 << (avg_bits() + 3);
+    (s.saturating_sub(64), (e + max_chunk).min(size))
+}
+
+/// The chunks of slice [s, e) of a file of `size` bytes, from its bytes `b` = [b0, b1) (see
+/// `slice_window`).
+pub fn chunk_slice(b: &[u8], b0: u64, s: u64, e: u64, size: u64) -> SliceChunks {
     let bits = avg_bits();
     let (min_chunk, max_chunk) = (1u64 << (bits - 2), 1u64 << (bits + 3));
-    let mut jobs: Vec<(usize, u64, u64)> = Vec::new(); // (file in round, start, end)
-    for (k, &(_, _, _, size)) in round.iter().enumerate() {
-        let mut s = 0;
+    let b1 = b0 + b.len() as u64;
+    // candidates in (s, b1]
+    let mut cands = Vec::with_capacity(((b1 - s) >> bits) as usize * 2 + 8);
+    gear_cands(b, (s - b0) as usize, bits, b0, &mut cands);
+    // chunks from s, those that start before e
+    let (mut starts, mut keys) = (Vec::new(), Vec::new());
+    let mut p0 = s;
+    let mut ci = 0;
+    while p0 < e {
+        while ci < cands.len() && cands[ci] < p0 + min_chunk {
+            ci += 1;
+        }
+        let lim = (p0 + max_chunk).min(size);
+        let end = if ci < cands.len() && cands[ci] <= lim { cands[ci] } else { lim };
+        starts.push(p0);
+        keys.push((chunk_key(&b[(p0 - b0) as usize..(end - b0) as usize]), (end - p0) as u32));
+        p0 = end;
+    }
+    SliceChunks { starts, keys, cands }
+}
+
+/// A file's chunks from its slices' (in order; `d`: the file's bytes).
+pub fn join(d: &[u8], slices: impl Iterator<Item = SliceChunks>) -> Vec<(u64, u32)> {
+    let bits = avg_bits();
+    let (min_chunk, max_chunk) = (1u64 << (bits - 2), 1u64 << (bits + 3));
+    let size = d.len() as u64;
+    let mut keys: Vec<(u64, u32)> = Vec::with_capacity((size >> bits) as usize + 1);
+    let mut at = 0u64; // the real chain: next chunk starts here
+    for sl in slices {
+        // follow the real chain over the slice's candidates until it meets one of the
+        // slice's own chunk starts
+        let mut ci = 0;
         loop {
-            let e = (s + SLICE).min(size);
-            jobs.push((k, s, e));
-            if e >= size {
+            if let Ok(i) = sl.starts.binary_search(&at) {
+                keys.extend_from_slice(&sl.keys[i..]);
+                let (last_start, last) = (sl.starts[sl.starts.len() - 1], sl.keys[sl.keys.len() - 1]);
+                at = last_start + last.1 as u64;
                 break;
             }
-            s = e;
-        }
-    }
-    let slices: Vec<io::Result<SliceChunks>> = crate::par::map(&jobs, threads, |&(k, s, e)| {
-        let (_, p, off, size) = round[k];
-        let f = File::open(p)?;
-        let b0 = s.saturating_sub(64);
-        let b1 = (e + max_chunk).min(size);
-        // one buffer per thread, reused: a fresh one would be faulted in and zeroed page by page
-        thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
-        let mut b = BUF.with(|x| std::mem::take(&mut *x.borrow_mut()));
-        b.resize((b1 - b0) as usize, 0);
-        read_at(&f, &mut b, off + b0)?;
-        // candidates in (s, b1]
-        let mut cands = Vec::with_capacity(((b1 - s) >> bits) as usize * 2 + 8);
-        gear_cands(&b, (s - b0) as usize, bits, b0, &mut cands);
-        // chunks from s, those that start before e
-        let (mut starts, mut keys) = (Vec::new(), Vec::new());
-        let mut p0 = s;
-        let mut ci = 0;
-        while p0 < e {
-            while ci < cands.len() && cands[ci] < p0 + min_chunk {
+            if sl.starts.last().is_none_or(|&l| at > l) {
+                break; // the chain skipped past this slice's chunk starts
+            }
+            while ci < sl.cands.len() && sl.cands[ci] < at + min_chunk {
                 ci += 1;
             }
-            let lim = (p0 + max_chunk).min(size);
-            let end = if ci < cands.len() && cands[ci] <= lim { cands[ci] } else { lim };
-            starts.push(p0);
-            keys.push((chunk_key(&b[(p0 - b0) as usize..(end - b0) as usize]), (end - p0) as u32));
-            p0 = end;
+            let lim = (at + max_chunk).min(size);
+            let end = if ci < sl.cands.len() && sl.cands[ci] <= lim { sl.cands[ci] } else { lim };
+            keys.push((chunk_key(&d[at as usize..end as usize]), (end - at) as u32));
+            at = end;
         }
-        BUF.with(|x| *x.borrow_mut() = b);
-        Ok(SliceChunks { starts, keys, cands })
-    });
-    // join each file's slices in order
-    let mut out: Vec<io::Result<Vec<(u64, u32)>>> = Vec::with_capacity(round.len());
-    let mut si = slices.into_iter();
-    for (k, &(_, p, off, size)) in round.iter().enumerate() {
-        let n = jobs.iter().filter(|j| j.0 == k).count();
-        let mine: Vec<io::Result<SliceChunks>> = si.by_ref().take(n).collect();
-        out.push((|| {
-            let mut keys: Vec<(u64, u32)> = Vec::with_capacity((size >> bits) as usize + 1);
-            let mut at = 0u64; // the real chain: next chunk starts here
-            let mut f: Option<File> = None;
-            for sl in mine {
-                let sl = sl?;
-                // follow the real chain over the slice's candidates until it meets one of
-                // the slice's own chunk starts
-                let mut ci = 0;
-                loop {
-                    if let Ok(i) = sl.starts.binary_search(&at) {
-                        keys.extend_from_slice(&sl.keys[i..]);
-                        let (last_start, last) = (sl.starts[sl.starts.len() - 1], sl.keys[sl.keys.len() - 1]);
-                        at = last_start + last.1 as u64;
-                        break;
-                    }
-                    if sl.starts.last().is_none_or(|&l| at > l) {
-                        break; // the chain skipped past this slice's chunk starts
-                    }
-                    while ci < sl.cands.len() && sl.cands[ci] < at + min_chunk {
-                        ci += 1;
-                    }
-                    let lim = (at + max_chunk).min(size);
-                    let end = if ci < sl.cands.len() && sl.cands[ci] <= lim { sl.cands[ci] } else { lim };
-                    let fh = match &f {
-                        Some(x) => x,
-                        None => f.insert(File::open(p)?),
-                    };
-                    let mut buf = vec![0u8; (end - at) as usize];
-                    read_at(fh, &mut buf, off + at)?;
-                    keys.push((chunk_key(&buf), (end - at) as u32));
-                    at = end;
-                }
-            }
-            Ok(keys)
-        })());
     }
-    out
+    keys
+}
+
+/// The slices [s, e) a file of `size` bytes is chunked in.
+pub fn slices(size: u64) -> impl Iterator<Item = (u64, u64)> {
+    let n = size.div_ceil(SLICE).max(1);
+    (0..n).map(move |k| (k * SLICE, ((k + 1) * SLICE).min(size)))
+}
+
+/// `chunk_file` for every file of a round at once (its bytes in memory), with the same
+/// chunks. A boundary depends only on the 64 bytes before it (the gear hash forgets older
+/// bytes) and on the minimum / maximum chunk length since the previous boundary. So every
+/// slice of every file is hashed and keyed on its own thread, as if a chunk started at the
+/// slice start; joining the slices in order, the real chain soon lands on one of the
+/// slice's boundaries, and from there on the slice's chunks are the real ones (the few
+/// before are keyed again).
+fn chunk_round(round: &[&[u8]], threads: usize) -> Vec<Vec<(u64, u32)>> {
+    let jobs: Vec<(usize, u64, u64)> = round.iter().enumerate().flat_map(|(k, d)| slices(d.len() as u64).map(move |(s, e)| (k, s, e))).collect();
+    let done: Vec<SliceChunks> = crate::par::map(&jobs, threads, |&(k, s, e)| {
+        let size = round[k].len() as u64;
+        let (b0, b1) = slice_window(s, e, size);
+        chunk_slice(&round[k][b0 as usize..b1 as usize], b0, s, e, size)
+    });
+    let mut it = done.into_iter();
+    round.iter().map(|d| join(d, it.by_ref().take(slices(d.len() as u64).count()))).collect()
+}
+
+/// The chunks of each of a round's files (in memory), for `Dedup::round`. Needs nothing
+/// from earlier rounds, so the next round is chunked while this one is looked up.
+pub fn chunk(round: &[&[u8]], threads: usize) -> Vec<Vec<(u64, u32)>> {
+    chunk_round(round, threads)
 }
 
 fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -303,8 +300,9 @@ struct Index {
 
 impl Index {
     fn new(chunks: u64) -> Index {
-        // at most 1/32 of the RAM budget
-        let max = ((crate::sys::mem_budget() / 256).max(1 << 17).next_power_of_two() / 2).max(1 << 16);
+        // all shards together: at most a quarter of the RAM budget (this was per shard, so a
+        // big folder on a small machine could ask for more than all of its RAM)
+        let max = ((crate::sys::mem_budget() / 4 / 8 / SHARDS as u64).max(1 << 17).next_power_of_two() / 2).max(1 << 16);
         let cap = (chunks + chunks / 2).next_power_of_two().clamp(1 << 16, max);
         Index { slots: vec![0; cap as usize], used: 0 }
     }
@@ -381,7 +379,6 @@ pub struct Dedup {
     starts: Vec<u64>,
     total: u64,
     t0: std::time::Instant,
-    tchunk: f64,
 }
 
 impl Dedup {
@@ -390,13 +387,13 @@ impl Dedup {
         // the index in shards by key: a chunk only meets earlier chunks with its own key, so
         // the shards run in parallel, each in stream order, with the same answers
         let shards = (0..SHARDS).map(|_| std::sync::Mutex::new(Index::new((est_total >> avg_bits()) / SHARDS as u64))).collect();
-        Dedup { shards, files: Vec::new(), starts: Vec::new(), total: 0, t0: std::time::Instant::now(), tchunk: 0.0 }
+        Dedup { shards, files: Vec::new(), starts: Vec::new(), total: 0, t0: std::time::Instant::now() }
     }
 
     /// The pieces of the next files (entry index, path, offset, length: a whole file or a
     /// part of one; in stream order), for each that has at least one copy. Copies only point at pieces that stay literal in
     /// their file, earlier in the stream.
-    pub fn round(&mut self, round: &[(usize, &Path, u64, u64)], threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
+    pub fn round(&mut self, round: &[(usize, &Path, u64, u64)], data: &[&[u8]], chunks: Vec<Vec<(u64, u32)>>, threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
         let o0 = self.files.len();
         for f in round {
             self.starts.push(self.total);
@@ -406,49 +403,50 @@ impl Dedup {
         let (files, starts, shards, t0) = (&self.files, &self.starts, &self.shards, self.t0);
         let shard_of = |key: u64| ((key >> 34) as usize) & (SHARDS - 1);
         let tm = crate::sys::dev_flag("NZ_DDT");
-        let tc = std::time::Instant::now();
-        let chunks = chunk_round(round, threads).into_iter().collect::<io::Result<Vec<_>>>()?;
-        let tchunk = tc.elapsed().as_secs_f64();
         let lapt = |w: &str| {
             if tm {
                 eprintln!("    {w} {:.3}", t0.elapsed().as_secs_f64());
             }
         };
         lapt("chunked");
-        // every chunk of the round: (key, stream offset), each file's on its own thread
-    
+        // the round's chunks in parts of about equal count (a part may span files or cover
+        // part of one big file), each sorted into the shards in order: (key, stream offset,
+        // chunk). The parts' first offsets come from one pass over the lengths.
         let counts: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
         let nk: usize = counts.iter().sum();
-        let mut keys: Vec<(u64, u64)> = vec![(0, 0); nk];
+        let part = nk.div_ceil(threads * 2).max(1 << 14);
+        // (file, chunk in file, stream offset, global chunk index) where each part starts
+        let mut heads: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(nk / part + 1);
         {
-            let mut slices = Vec::with_capacity(counts.len());
-            let mut rest = &mut keys[..];
-            for &c in &counts {
-                let (a, b) = rest.split_at_mut(c);
-                slices.push(a);
-                rest = b;
-            }
-            crate::par::for_chunks(slices, threads, |j, sl| {
+            let mut k = 0usize;
+            for (j, c) in chunks.iter().enumerate() {
                 let mut at = starts[o0 + j];
-                for (d, &(key, len)) in sl.iter_mut().zip(&chunks[j]) {
-                    *d = (key, at);
+                for (i, &(_, len)) in c.iter().enumerate() {
+                    if k % part == 0 {
+                        heads.push((j, i, at, k));
+                    }
                     at += len as u64;
+                    k += 1;
                 }
-            });
+            }
         }
         lapt("keys");
-        // each part of the round's chunks sorted into the shards (in order)
-        let part = nk.div_ceil(threads * 2).max(1 << 14);
-        let ranges: Vec<(usize, usize)> = (0..nk.div_ceil(part)).map(|p| (p * part, ((p + 1) * part).min(nk))).collect();
-        // (key, offset, chunk): read in order by the shard, no lookups back into `keys`
-        let parts: Vec<Vec<Vec<(u64, u64, u32)>>> = crate::par::map(&ranges, threads, |&(a, b)| {
-            let mut by: Vec<Vec<(u64, u64, u32)>> = vec![Vec::with_capacity((b - a) / SHARDS * 2); SHARDS];
-            for (k, &(key, at)) in keys[a..b].iter().enumerate() {
-                by[shard_of(key)].push((key, at, (a + k) as u32));
+        let parts: Vec<Vec<Vec<(u64, u64, u32)>>> = crate::par::map(&heads, threads, |&(mut j, mut i, mut at, k0)| {
+            let n = part.min(nk - k0);
+            let mut by: Vec<Vec<(u64, u64, u32)>> = vec![Vec::with_capacity(n / SHARDS * 2); SHARDS];
+            for k in k0..k0 + n {
+                while i >= chunks[j].len() {
+                    j += 1;
+                    i = 0;
+                    at = starts[o0 + j];
+                }
+                let (key, len) = chunks[j][i];
+                by[shard_of(key)].push((key, at, k as u32));
+                at += len as u64;
+                i += 1;
             }
             by
         });
-        drop(keys);
         lapt("by");
         // per chunk: the earlier position + 1, or 0 (zeroed memory comes free from the OS)
         let mut found_mem = vec![0u64; nk];
@@ -540,23 +538,31 @@ impl Dedup {
         if g0 < items.len() {
             groups.push(&items[g0..]);
         }
+        // bytes [off, off + len) of entry `e` if this round holds them in memory
+        let in_round = |e: usize, off: u64, len: u64| -> Option<&[u8]> {
+            round.iter().zip(data).find(|((x, _, o, l), _)| *x == e && *o <= off && off + len <= o + l).map(|((_, _, o, _), d)| &d[(off - o) as usize..(off - o + len) as usize])
+        };
         let ok: Vec<Result<Vec<bool>, (usize, io::Error)>> = crate::par::map(&groups, threads, |g| {
             let mut open: HashMap<usize, File> = HashMap::new();
-            let mut scratch = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+            let mut scratch = vec![0u8; 1 << 20];
             let mut r = Vec::with_capacity(g.len());
             for &(fi, at, src, off, len) in g.iter() {
-                let own = files[fi].0;
-                for e in [own, src] {
-                    if !open.contains_key(&e) {
-                        // a few handles per job: jobs run on every thread, and the process may
-                        // only hold so many files open
-                        if open.len() >= OPEN_PER_JOB {
-                            open.retain(|&k, _| k == own || k == src);
+                let j = fi - o0;
+                let own = &data[j][at as usize..(at + len) as usize];
+                let same = match in_round(src, off, len) {
+                    Some(s) => s == own,
+                    None => {
+                        if !open.contains_key(&src) {
+                            // a few handles per job: jobs run on every thread, and the process
+                            // may only hold so many files open
+                            if open.len() >= OPEN_PER_JOB {
+                                open.clear();
+                            }
+                            open.insert(src, File::open(path_of(src)).map_err(|x| (fi, x))?);
                         }
-                        open.insert(e, File::open(path_of(e)).map_err(|x| (fi, x))?);
+                        same_at(own, &open[&src], off, &mut scratch).map_err(|x| (fi, x))?
                     }
-                }
-                let same = same_at(&open[&own], files[fi].2 + at, &open[&src], off, len, &mut scratch).map_err(|x| (fi, x))?;
+                };
                 r.push(same);
             }
             Ok(r)
@@ -586,27 +592,23 @@ impl Dedup {
         if tm {
             eprintln!("  dedup: confirmed at {:.3}s", t0.elapsed().as_secs_f64());
         }
-        self.tchunk += tchunk;
         if tm {
-            eprintln!("  dedup: {} files {} MB so far, chunking {:.3}s", self.files.len(), self.total >> 20, self.tchunk);
+            eprintln!("  dedup: {} files {} MB so far", self.files.len(), self.total >> 20);
         }
         Ok(res)
     }
 }
 
-/// Compares `len` bytes at `a_off` of `a` with `b_off` of `b` (a copy shorter than 1 MB
-/// stays in `buf.0`).
-fn same_at(a: &File, a_off: u64, b: &File, b_off: u64, len: u64, buf: &mut (Vec<u8>, Vec<u8>)) -> io::Result<bool> {
-    let (x, y) = (&mut buf.0, &mut buf.1);
-    let mut done = 0u64;
-    while done < len {
-        let k = (len - done).min(x.len() as u64) as usize;
-        read_at(a, &mut x[..k], a_off + done)?;
-        read_at(b, &mut y[..k], b_off + done)?;
-        if x[..k] != y[..k] {
+/// Compares `a` with the same number of bytes at `off` of `b`.
+fn same_at(a: &[u8], b: &File, off: u64, buf: &mut [u8]) -> io::Result<bool> {
+    let mut done = 0usize;
+    while done < a.len() {
+        let k = (a.len() - done).min(buf.len());
+        read_at(b, &mut buf[..k], off + done as u64)?;
+        if a[done..done + k] != buf[..k] {
             return Ok(false);
         }
-        done += k as u64;
+        done += k;
     }
     Ok(true)
 }
@@ -634,9 +636,8 @@ mod tests {
         let q = p.with_extension("small");
         std::fs::write(&q, &v[..300_000]).unwrap();
         let b = super::chunk_file(&q, 300_000).unwrap();
-        let round = [(0, p.as_path(), 0, v.len() as u64), (1, q.as_path(), 0, 300_000), (2, p.as_path(), 0, v.len() as u64)];
-        let r = super::chunk_round(&round, 4);
-        assert!(r[0].as_ref().unwrap() == &a && r[1].as_ref().unwrap() == &b && r[2].as_ref().unwrap() == &a);
+        let r = super::chunk_round(&[&v[..], &v[..300_000], &v[..]], 4);
+        assert!(r[0] == a && r[1] == b && r[2] == a);
         let _ = std::fs::remove_file(&q);
         let _ = std::fs::remove_file(&p);
     }

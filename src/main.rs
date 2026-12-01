@@ -192,12 +192,12 @@ fn run(a: Args) -> io::Result<()> {
                 let bar = progress::start("compressing", total, a.progress);
                 let plan = archive::Plan::default();
                 let (st, (dups, rep)) = std::thread::scope(|sc| {
-                    let planner = sc.spawn(|| archive::plan_folder(entries, opts.threads, &plan));
+                    let planner = std::thread::Builder::new().name("nz-plan".into()).spawn_scoped(sc, || archive::plan_folder(entries, opts.threads, &plan));
                     let st = container::compress(&plan, FLAG_DIR, &mut out, &opts);
                     if st.is_err() {
                         plan.stop();
                     }
-                    (st, planner.join().unwrap_or((0, 0)))
+                    (st, planner.expect("spawn").join().unwrap_or((0, 0)))
                 });
                 let st = st?;
                 drop(bar);
