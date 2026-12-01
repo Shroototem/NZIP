@@ -11,7 +11,7 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 0.108 s, incr 0.228 -> 0.208 s, exe 0.189 -> 0.170 s, jar 0.191 -> 0.187 s.
 
 - Machine: AMD Ryzen 9 3900X (12 cores / 24 threads), files in page cache, output on tmpfs.
-- nzip defaults: `--cpu 99`, `--ram 99`, `--priority low`.
+- nzip defaults: `--cpu 99`, `--ram 99`, `--disk 99`, `--priority low` (`--disk` added 2026-11-30; earlier rows ran without it).
 - Compress: `nzip -c [--fast] -f <folder> -o out.nz`, wall clock (fast: best of 3, max: 1 run).
 - Decompress: `nzip -t out.nz` (test, no files written), the same as the reference `7z t`.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.

@@ -617,11 +617,19 @@ impl Target {
 }
 
 /// A writer thread's own buffers and the files it has open for reading back.
-#[derive(Default)]
 struct Worker {
     back: Vec<u8>,
     gather: Vec<u8>,
     readers: Vec<(Arc<Src>, File)>,
+    /// writes on their way to the disk (bounded, see disk.rs)
+    behind: crate::disk::Behind<Arc<Target>>,
+}
+
+impl crate::disk::Handle for Arc<Target> {
+    fn file(&self) -> &File {
+        // only files that were written to get here
+        self.file.get().expect("written file is open")
+    }
 }
 
 impl Worker {
@@ -676,7 +684,11 @@ impl Worker {
         if parts.is_empty() {
             return Ok(());
         }
-        crate::sys::write_vec_at(f, &parts, job.off, &mut self.gather)
+        crate::disk::admit();
+        crate::sys::write_vec_at(f, &parts, job.off, &mut self.gather)?;
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        self.behind.wrote(job.t.clone(), job.off, len as u64);
+        Ok(())
     }
 }
 
@@ -720,7 +732,7 @@ impl Writers {
                 tx.push(t);
                 let sh = sh.clone();
                 std::thread::spawn(move || {
-                    let mut me = Worker::default();
+                    let mut me = Worker { back: Vec::new(), gather: Vec::new(), readers: Vec::new(), behind: crate::disk::Behind::new(crate::disk::IN_FLIGHT / n as u64) };
                     while let Ok(job) = rx.recv() {
                         let cost = job.cost();
                         if sh.err.lock().unwrap().is_none()

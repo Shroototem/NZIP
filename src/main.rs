@@ -4,6 +4,7 @@ mod archive;
 mod codec;
 mod container;
 mod dedup;
+mod disk;
 // GPU kernels: not used by the compressor yet, built in dev (tune) builds only
 #[cfg(feature = "tune")]
 mod gpu;
@@ -47,6 +48,9 @@ OPTIONS:
   --ram PCT     share of free RAM to use, 1-100 (default 99); fewer blocks run at once
                 when it is low
   -m SIZE       exact memory budget, e.g. 4G (overrides --ram)
+  --disk PCT    share of the output disk's time to use, 1-100 (default 99); nzip
+                pauses its writes while the disk is busier, so other programs'
+                disk access gets through, for at most (100 - PCT)% of the time
   -f            overwrite existing output
   -v            verbose
 ";
@@ -125,6 +129,10 @@ fn parse() -> Result<Args, String> {
                 let p: u64 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--ram needs a percentage 1-100")?;
                 sys::set_ram_share(p);
             }
+            "--disk" => {
+                let p: u32 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--disk needs a percentage 1-100")?;
+                disk::set_share(p);
+            }
             "-p" | "--progress" => a.progress = true,
             "-T" => a.threads = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?,
             "-b" => a.block = Some(it.next().as_deref().and_then(parse_size).filter(|&n| n > 0).ok_or("-b needs a size")?),
@@ -172,7 +180,8 @@ fn run(a: Args) -> io::Result<()> {
             };
             let t0 = Instant::now();
             let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
-            let mut out = BufWriter::with_capacity(1 << 20, file);
+            disk::watch(guard.temp_path());
+            let mut out = BufWriter::with_capacity(1 << 20, disk::Paced::new(file));
             let mut dup_bytes = 0u64;
             let st = if input.is_dir() {
                 // never pack the archive being written, wherever -o puts it
@@ -205,7 +214,7 @@ fn run(a: Args) -> io::Result<()> {
                 drop(bar);
                 st
             };
-            out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            out.into_inner().map_err(|e| e.into_error())?.into_inner().sync_all()?;
             guard.commit()?;
             let dt = t0.elapsed().as_secs_f64();
             // real input size: duplicate files count although they are stored once
@@ -241,6 +250,7 @@ fn run(a: Args) -> io::Result<()> {
                 let out_path = a.output.clone().unwrap_or_else(|| outfile::unpack_name(&input));
                 if h.flags & FLAG_DIR != 0 {
                     let guard = outfile::OutDir::create(&out_path, a.force)?;
+                    disk::watch(guard.temp_path());
                     let mut u = archive::Unpacker::new(guard.temp_path(), a.threads);
                     let n = container::decompress(&r, at, &h, &mut u, a.threads)?;
                     let extra = u.finish()?;
@@ -249,6 +259,7 @@ fn run(a: Args) -> io::Result<()> {
                     (n, extra)
                 } else {
                     let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
+                    disk::watch(guard.temp_path());
                     let mut out = archive::FileSink::new(file);
                     let n = container::decompress(&r, at, &h, &mut out, a.threads)?;
                     out.finish()?;
