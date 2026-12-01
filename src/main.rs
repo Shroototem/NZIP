@@ -50,7 +50,7 @@ OPTIONS:
   -m SIZE       exact memory budget, e.g. 4G (overrides --ram)
   --disk PCT    share of the output disk's time to use, 1-100 (default 99); nzip
                 pauses its writes while the disk is busier, so other programs'
-                disk access gets through
+                disk access gets through, for at most (100 - PCT)% of the time
   -f            overwrite existing output
   -v            verbose
 ";

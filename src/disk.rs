@@ -8,7 +8,11 @@
 //!   disk access waits behind that queue (the desktop stutters).
 //! - Disk share: a sampler thread reads how busy the output's disk is (the kernel's
 //!   per-disk busy time). While it is busier than the share allows over the last
-//!   `WINDOW` of samples, writers pause, so other programs' requests get through.
+//!   `WINDOW` of samples, writers pause for a tick, so other programs' requests get
+//!   through. Pauses come out of a budget of (100 - share)% of the run time: the busy
+//!   time also counts nzip's own reads (compressing a folder from the same disk keeps it
+//!   busy all the time), so without the budget writers could wait on a disk that never
+//!   goes quiet. With it, --disk 99 costs at most 1% of the time.
 //!
 //! Both are dynamic (nothing measured ahead or stored). Elsewhere than Linux both do nothing.
 
@@ -22,8 +26,8 @@ pub const IN_FLIGHT: u64 = 128 << 20;
 
 /// Share of the disk's time nzip may keep it busy, in percent (100 = no limit).
 static SHARE: AtomicU32 = AtomicU32::new(99);
-/// Set by the sampler while the disk is busier than the share allows.
-static OVER: AtomicBool = AtomicBool::new(false);
+/// Set by the sampler for a tick while writers should pause.
+static PAUSE: AtomicBool = AtomicBool::new(false);
 /// Set once the output is known to be on a real disk (bounded writeback is pointless
 /// on a RAM disk and costs a call per write).
 static REAL: AtomicBool = AtomicBool::new(false);
@@ -33,12 +37,12 @@ pub fn set_share(pct: u32) {
     SHARE.store(pct.clamp(1, 100), Ordering::Relaxed);
 }
 
-/// Waits while the disk is busier than the share allows (at most ~0.5 s per call, so a
-/// disk kept busy by others slows nzip down but never stops it).
+/// Waits while the sampler has writers pause (a tick at a time, within the budget; at
+/// most about a tick per call, in case the sampler is late to lift the pause).
 pub fn admit() {
     let mut n = 0;
-    while OVER.load(Ordering::Relaxed) && n < 250 {
-        std::thread::sleep(Duration::from_millis(2));
+    while PAUSE.load(Ordering::Relaxed) && n < 25 {
+        std::thread::sleep(Duration::from_millis(1));
         n += 1;
     }
 }
@@ -135,15 +139,20 @@ pub fn watch(path: &Path) {
     let _ = std::thread::Builder::new().name("nzip-disk".into()).spawn(move || sample(&stat, pct));
 }
 
-/// Samples per decision window, and the time between samples.
+/// Samples per decision window, and the time between samples (= one pause).
 const WINDOW: usize = 10;
 const TICK: Duration = Duration::from_millis(20);
+/// Most pause time saved up while the disk was quiet, in ticks (so a busy spell after a
+/// quiet one never stops the writers for long).
+const BANK: f64 = 2.0;
 
 fn sample(stat: &Path, pct: u32) {
     let mut ring: std::collections::VecDeque<(std::time::Instant, u64)> = Default::default();
+    // pause budget in ticks: grows by (100 - pct)% of each tick
+    let mut budget = 0.0f64;
     loop {
         let Some(busy) = busy_ms(stat) else {
-            OVER.store(false, Ordering::Relaxed);
+            PAUSE.store(false, Ordering::Relaxed);
             return;
         };
         let now = std::time::Instant::now();
@@ -154,7 +163,13 @@ fn sample(stat: &Path, pct: u32) {
         if let (Some(&(t0, b0)), true) = (ring.front(), ring.len() > 1) {
             let span = now.duration_since(t0).as_secs_f64() * 1000.0;
             let used = busy.saturating_sub(b0) as f64;
-            OVER.store(used * 100.0 > span * pct as f64, Ordering::Relaxed);
+            budget = (budget + (100 - pct) as f64 / 100.0).min(BANK);
+            let over = used * 100.0 > span * pct as f64;
+            let pause = over && budget >= 1.0;
+            if pause {
+                budget -= 1.0;
+            }
+            PAUSE.store(pause, Ordering::Relaxed);
         }
         std::thread::sleep(TICK);
     }

@@ -18,7 +18,7 @@ nzip --info                                   show detected hardware
 | `--priority P` | `low` (default), `idle` or `normal`: how much nzip yields to other programs |
 | `--ram PCT` | share of free RAM to use (default 99) |
 | `-m SIZE` | exact memory budget, e.g. `8G` (overrides `--ram`) |
-| `--disk PCT` | share of the output disk's busy time to use (default 99): writes pause while the disk is busier, and on Linux written data goes to the disk in a steady stream instead of piling up in RAM, so the desktop does not stutter |
+| `--disk PCT` | share of the output disk's busy time to use (default 99): writes pause while the disk is busier (for at most 100 − PCT % of the time), and on Linux written data goes to the disk in a steady stream instead of piling up in RAM, so the desktop does not stutter |
 | `-b SIZE` | block size (default 4M) |
 | `-p` | progress bar |
 | `-f`, `-v` | overwrite output, verbose (per-block info, peak RAM) |
