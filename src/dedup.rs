@@ -340,17 +340,6 @@ impl Index {
     }
 }
 
-/// Copies shorter than this are kept only if `worth` it.
-const SHORT: u64 = 4 << 10;
-
-/// A short copy costs ~10 bytes in the manifest and breaks the coder's context; it pays
-/// only for bytes the coder would spend more on (not padding, zeros or simple tables).
-pub fn worth(b: &[u8]) -> bool {
-    let bits = crate::codec::entropy_milli(b) as u64 * b.len() as u64 / 1000;
-    // the coder usually does ~3x better than order-0 on such data
-    bits / 8 / 3 >= 64
-}
-
 /// Copies from earlier in the same file must be at least this long: short ones break the
 /// coder's context for little gain. Small chunks pay off
 /// across files, where no coder can reach.
@@ -568,7 +557,7 @@ impl Dedup {
                     }
                 }
                 let same = same_at(&open[&own], at, &open[&src], off, len, &mut scratch).map_err(|x| (fi, x))?;
-                r.push(same && (len >= SHORT || worth(&scratch.0[..len as usize])));
+                r.push(same);
             }
             Ok(r)
         });

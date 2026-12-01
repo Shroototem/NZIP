@@ -11,11 +11,54 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 0.108 s, incr 0.228 -> 0.208 s, exe 0.189 -> 0.170 s, jar 0.191 -> 0.187 s.
 
 - Machine: AMD Ryzen 9 3900X (12 cores / 24 threads), files in page cache, output on tmpfs.
-- nzip defaults: `--cpu 99`, `--gpu 99`, `--ram 99`, `--priority low`.
+- nzip defaults: `--cpu 99`, `--ram 99`, `--disk 99`, `--priority low` (`--disk` added 2026-11-30; earlier rows ran without it).
 - Compress: `nzip -c [--fast] -f <folder> -o out.nz`, wall clock (fast: best of 3, max: 1 run).
 - Decompress: `nzip -t out.nz` (test, no files written), the same as the reference `7z t`.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
+
+## 2026-11-30 size round 5 (archive version 15, format unchanged)
+
+Dedup no longer drops short copies of low-entropy bytes (the `worth` rule was made for
+max mode's LZ, which coded zeros and padding almost for free; for the fast LZ any copy is
+cheaper). Every confirmed copy is kept. Median of 9 interleaved compress runs vs 1f8158f;
+every set extracted with `-d` and compared byte for byte (Linux, and text/so with the
+Windows exe under Wine).
+
+| Set | Before | Now | Size | Compress before | Compress now |
+|---|---:|---:|---:|---:|---:|
+| obj | 78,006,343 | 77,185,817 | -1.05% | 0.611 s | 0.597 s |
+| incr | 342,700,844 | 342,329,056 | -0.11% | 0.759 s | 0.762 s |
+| exe | 200,234,294 | 198,559,960 | -0.84% | 0.771 s | 0.750 s |
+| jar | 480,124,578 | 479,051,580 | -0.22% | 0.604 s | 0.601 s |
+| ar | 109,095,157 | 108,295,531 | -0.73% | 0.556 s | 0.543 s |
+| exebig | 237,471,284 | 237,471,284 | 0.00% | 0.943 s | 0.948 s |
+| media | 745,172,095 | 743,799,279 | -0.18% | 0.835 s | 0.836 s |
+| rlib | 194,324,809 | 194,105,094 | -0.11% | 0.725 s | 0.711 s |
+| rmeta | 273,183,258 | 272,414,936 | -0.28% | 0.808 s | 0.792 s |
+| so | 180,732,782 | 178,064,993 | -1.48% | 0.741 s | 0.729 s |
+| text | 28,577,783 | 28,017,524 | -1.96% | 0.498 s | 0.493 s |
+
+Decode (`-t`) unchanged (obj 0.106 -> 0.099 s, text 0.047 -> 0.043 s, others equal).
+
+Where the bytes go (fast LZ, stream sizes): Huffman is within 0.3-1.6% of the order-0
+entropy of every stream, so ANS would gain under 1%. obj: first literal after a match
+28%, tokens 23%, extra bits 14%. incr: raw literals 49% at 7.65 bits/byte. jar: 93% of
+literals stored raw (deflated entries). zstd at the same 4 MB window only beats us on incr
+with its optimal-parse levels (-16: 323.6 MB in 12 s, -19: 303.9 MB in 24 s; -9: 339.6 MB
+in 2.9 s); a 64 MB window barely helps it (-0.15%), a 1 GB long-distance window -5.7%.
+
+Measured and not taken (speed rule):
+- 4-byte main hash: obj -0.55%, incr -1.15%, exe -1.23%, so -1.2%, rmeta -0.9% more,
+  but +1-2.6% compress time on 7 of 11 sets.
+- 2-way buckets, 2^18 hash or long table: -0.2..-1.9% for +5-13% time; same-memory 2-way
+  or 4-way tables: incr/jar worse.
+- Dedup chunks of 128 B average (NZ_CDC=7): -0.3..-4.1% for +8-20% time.
+- Match worth weights / lazy thresholds: within +-0.3%.
+- Keeping each round's file bytes in memory (read once for dedup, confirms and blocks):
+  half the read volume but 10-15% slower (the extra 1 GB copy evicts the LZ workers' data
+  from cache). Confirming the next round while chunking the next, batching confirm reads
+  into spans, splitting long copies across threads, caching slot hashes: none faster.
 
 ## 2026-11-30 extraction speed, round 2 (archive version 15, same archives)
 

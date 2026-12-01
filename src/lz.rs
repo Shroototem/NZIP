@@ -504,7 +504,7 @@ fn knob(name: &str, def: usize) -> usize {
 struct Finder<const W: usize> {
     t: Vec<u32>,
     bits: u32,
-    /// most recent position per 8-byte hash (empty: off): finds long matches the 5-byte
+    /// most recent position per 8-byte hash: finds long matches the 5-byte
     /// table has lost to newer positions
     tl: Vec<u32>,
     lbits: u32,
@@ -531,18 +531,15 @@ impl<const W: usize> Finder<W> {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let (h, _) = self.slot(s, i);
             unsafe { _mm_prefetch(self.t.as_ptr().add(h) as *const i8, _MM_HINT_T0) };
-            if !self.tl.is_empty() {
-                let (hl, _) = self.lslot(s, i);
-                unsafe { _mm_prefetch(self.tl.as_ptr().add(hl) as *const i8, _MM_HINT_T0) };
-            }
+            let (hl, _) = self.lslot(s, i);
+            unsafe { _mm_prefetch(self.tl.as_ptr().add(hl) as *const i8, _MM_HINT_T0) };
         }
     }
     #[inline(always)]
     fn insert(&mut self, s: &[u8], i: usize) {
-        if !self.tl.is_empty() {
-            let (hl, tag) = self.lslot(s, i);
-            self.tl[hl] = i as u32 | tag;
-        }
+        let (hl, ltag) = self.lslot(s, i);
+        // safety: lslot is below 2^lbits = tl.len()
+        unsafe { *self.tl.get_unchecked_mut(hl) = i as u32 | ltag };
         let (h, tag) = self.slot(s, i);
         self.push(h, i as u32 | tag);
     }
@@ -562,7 +559,7 @@ impl<const W: usize> Finder<W> {
         self.prefetch(s, i + 1);
         let v = rd32(s, i);
         let mut best: Option<(usize, usize)> = None;
-        if !self.tl.is_empty() {
+        {
             let (hl, ltag) = self.lslot(s, i);
             // safety: lslot is below 2^lbits = tl.len()
             let slot = unsafe { self.tl.get_unchecked_mut(hl) };
@@ -618,7 +615,7 @@ fn parse_w<const W: usize>(s: &[u8]) -> (Vec<u8>, Vec<Seq>) {
     t.clear();
     t.resize((1 << knob("NZ_FHB", HASH_BITS as usize)) * W, 0);
     tl.clear();
-    tl.resize(if lbits > 0 { 1 << lbits } else { 0 }, 0);
+    tl.resize(1 << lbits.max(1), 0);
     let mut f = Finder::<W> {
         t,
         bits: knob("NZ_FHB", HASH_BITS as usize) as u32,
