@@ -17,6 +17,18 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-12-01 shared writeback budget (extraction)
+
+A recorded `-d` of the full lodestone archive (185 s, 579 MB/s) had the SSD fully busy only
+about 45 s of the time; elsewhere it sat 40-85% busy with only 3-6 requests queued. The 128 MB
+writeback bound was split evenly over the writer threads (6 here), so one big file being
+written alone had only about 21 MB on its way. Now the 128 MB is shared: a writer may go past
+its share while all writers together stay under 128 MB (peak dirty + writeback 133-147 MB,
+before 42-87 MB). `-d` to the SSD including the final `sync`, median of 3 vs c313eb3:
+exebig 1.672 -> 1.412 s (-16%), obj 1.159 -> 0.989 (-15%), so 1.381 -> 1.289 (-7%),
+text 1.227 -> 1.178 (-4%), rmeta 1.449 -> 1.389 (-4%), jar 2.158 -> 2.074 (-4%),
+ar 1.583 -> 1.543 (-3%). exebig, obj, jar and text compared with `diff -r`: identical.
+
 ## 2026-12-01 round memory, overlapped planning, faster extraction to disk (archive version 16, format unchanged)
 
 From one recorded run of the full ~100 GB lodestone folder (disk and CPU every 100 ms):

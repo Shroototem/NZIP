@@ -2,8 +2,8 @@
 //!
 //! Two parts:
 //! - Bounded writeback (Linux): every write is handed to the disk right away
-//!   (`sync_file_range`), and a writer waits once more than its share of `IN_FLIGHT`
-//!   bytes are still on their way. Without it the kernel lets gigabytes of written data
+//!   (`sync_file_range`), and once more than `IN_FLIGHT` bytes are still on their way
+//!   over all writers, the writers over their share wait. Without it the kernel lets gigabytes of written data
 //!   pile up in RAM and then flushes them in one long burst, and every other program's
 //!   disk access waits behind that queue (the desktop stutters).
 //! - Disk share: a sampler thread reads how busy the output's disk is (the kernel's
@@ -86,17 +86,36 @@ impl Handle for std::sync::Arc<File> {
 /// Most writes a writer keeps track of (each holds its file open).
 const MAX_ENTRIES: usize = 64;
 
-/// Bytes a writer has written and not yet seen on the disk (or let go of), and a signal
-/// for the writer when that drops.
-type Count = std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>;
+/// Written bytes on their way to the disk over all writers, and a signal for waiting
+/// writers when that drops.
+static FLIGHT: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static ROOM: std::sync::Condvar = std::sync::Condvar::new();
 
-/// A writer's writes on their way to the disk, at most `cap` bytes. The calls that hand
-/// them to the disk are made by a helper thread: on some file systems (btrfs with
-/// compression) starting writeback takes as long as the write itself, and the writer
-/// should not wait for it. The helper starts when the first write needs it.
+/// Bytes one writer has written and not yet seen on the disk (or let go of).
+type Count = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// The writers' own count and the shared one drop by `len`.
+fn landed(own: &Count, len: u64) {
+    own.fetch_sub(len, Ordering::AcqRel);
+    *FLIGHT.lock().unwrap() -= len;
+    ROOM.notify_all();
+}
+
+/// Whether a writer with `own` bytes on their way, and a share of `cap`, must wait: only
+/// while it is over its share and all writers together are over `IN_FLIGHT`. A writer
+/// alone (one big file) gets the whole of `IN_FLIGHT`: with only its share, too few
+/// writes were queued to keep the disk busy.
+fn over(own: u64, cap: u64, flight: u64) -> bool {
+    own > cap && flight > IN_FLIGHT
+}
+
+/// A writer's writes on their way to the disk (see `over`). The calls that hand them to
+/// the disk are made by a helper thread: on some file systems (btrfs with compression)
+/// starting writeback takes as long as the write itself, and the writer should not wait
+/// for it. The helper starts when the first write needs it.
 pub struct Behind<T: Handle + Send + 'static> {
     cap: u64,
-    count: Count,
+    own: Count,
     tx: Option<std::sync::mpsc::Sender<(T, u64, u64)>>,
     helper: Option<std::thread::JoinHandle<()>>,
 }
@@ -104,34 +123,34 @@ pub struct Behind<T: Handle + Send + 'static> {
 impl<T: Handle + Send + 'static> Behind<T> {
     /// `cap`: this writer's share of `IN_FLIGHT`.
     pub fn new(cap: u64) -> Behind<T> {
-        Behind { cap: cap.max(8 << 20), count: Default::default(), tx: None, helper: None }
+        Behind { cap: cap.max(8 << 20), own: Default::default(), tx: None, helper: None }
     }
 
     /// Records a write of [off, off + len) to `f` (already made): has it started on its
-    /// way, then waits while more than the cap is on its way.
+    /// way, then waits while this writer must (see `over`).
     pub fn wrote(&mut self, f: T, off: u64, len: u64) {
         if len == 0 || !REAL.load(Ordering::Relaxed) {
             return;
         }
         if self.tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
-            let (count, cap) = (self.count.clone(), self.cap);
-            let h = std::thread::Builder::new().name("nz-flush".into()).spawn(move || flush(rx, cap, count));
+            let (own, cap) = (self.own.clone(), self.cap);
+            let h = std::thread::Builder::new().name("nz-flush".into()).spawn(move || flush(rx, cap, own));
             match h {
                 Ok(h) => (self.tx, self.helper) = (Some(tx), Some(h)),
                 // no thread: start it here
                 Err(_) => return start(f.file(), off, len),
             }
         }
-        let (m, cv) = &*self.count;
-        *m.lock().unwrap() += len;
+        self.own.fetch_add(len, Ordering::AcqRel);
+        *FLIGHT.lock().unwrap() += len;
         if self.tx.as_ref().is_some_and(|tx| tx.send((f, off, len)).is_err()) {
-            *m.lock().unwrap() -= len;
+            landed(&self.own, len);
             return;
         }
-        let mut n = m.lock().unwrap();
-        while *n > self.cap {
-            n = cv.wait(n).unwrap();
+        let mut g = FLIGHT.lock().unwrap();
+        while over(self.own.load(Ordering::Acquire), self.cap, *g) {
+            g = ROOM.wait(g).unwrap();
         }
     }
 
@@ -150,16 +169,11 @@ impl<T: Handle + Send + 'static> Drop for Behind<T> {
     }
 }
 
-/// The helper: starts each write on its way, and waits for the oldest while more than
-/// `cap` bytes are on their way.
-fn flush<T: Handle>(rx: std::sync::mpsc::Receiver<(T, u64, u64)>, cap: u64, count: Count) {
+/// The helper: starts each write on its way, and waits for the oldest while its writer
+/// must wait (see `over`).
+fn flush<T: Handle>(rx: std::sync::mpsc::Receiver<(T, u64, u64)>, cap: u64, own: Count) {
     let mut q: std::collections::VecDeque<(T, u64, u64)> = Default::default();
     let mut bytes = 0;
-    let done = |l: u64| {
-        let (m, cv) = &*count;
-        *m.lock().unwrap() -= l;
-        cv.notify_one();
-    };
     while let Ok((f, off, len)) = rx.recv() {
         start(f.file(), off, len);
         // a write right after the previous one of the same file extends its entry
@@ -173,15 +187,17 @@ fn flush<T: Handle>(rx: std::sync::mpsc::Receiver<(T, u64, u64)>, cap: u64, coun
         while q.len() > MAX_ENTRIES {
             let Some((_, _, l)) = q.pop_front() else { break };
             bytes -= l;
-            done(l);
+            landed(&own, l);
         }
-        while bytes > cap {
+        while over(bytes, cap, *FLIGHT.lock().unwrap()) {
             let Some((g, o, l)) = q.pop_front() else { break };
             wait(g.file(), o, l);
             bytes -= l;
-            done(l);
+            landed(&own, l);
         }
     }
+    // the rest is on its way; stop counting it
+    landed(&own, bytes);
 }
 
 /// Looks up the disk that holds `path`: turns on bounded writeback when it is a real
