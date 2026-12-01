@@ -17,6 +17,41 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-12-01 disk read-ahead and huge-file parts (archive version 16)
+
+Every file byte was already read from disk once (the second read, by the block workers,
+hits the page cache), but the disk sat idle while each round was planned. Now:
+- a read-ahead thread asks the kernel (`posix_fadvise WILLNEED`, Linux) to load the next
+  256 MB of files while the current round is planned. It needs no CPU token, so packing
+  threads no longer hold disk reads back;
+- files over 256 MB go into the stream in equal parts of at most 128 MB, one round each
+  (manifest kind 3 with pieces ending early, then kind 4 = more pieces of that file), so
+  packing starts long before such a file is read. Before, a 1.3 GB file was read and
+  chunked whole before any block of it was packed.
+
+Cold = file pages evicted first (`posix_fadvise DONTNEED`), read from the SATA SSD (btrfs
+zstd:3). Median of 3 cold and 5 warm interleaved runs vs 7f76b33. Every set passes `-t`;
+exebig, exe, media and a synthetic folder (a 300 MB file with repeats across its parts,
+its duplicate, a second big file copying from it, small and empty files) were extracted
+with `-d` and compared with `diff -r`.
+
+| Set | Size before | Size now | Cold before | Cold now | Change | Warm change |
+|---|---:|---:|---:|---:|---:|---:|
+| obj | 77,185,817 | 77,185,817 | 0.834 s | 0.765 s | -8.3% | +1.9% |
+| jar | 479,051,580 | 479,051,580 | 2.009 s | 1.946 s | -3.1% | 0.0% |
+| exe | 198,559,960 | 198,482,241 | 1.076 s | 1.053 s | -2.1% | +2.2% |
+| text | 28,017,524 | 28,017,524 | 0.622 s | 0.576 s | -7.4% | +5.2% |
+| exebig | 237,471,284 | 237,471,825 | 1.393 s | 1.262 s | -9.4% | -7.4% |
+| media | 743,799,279 | 743,799,352 | 2.150 s | 2.018 s | -6.1% | -1.5% |
+| so | 178,064,993 | 177,905,294 | 1.052 s | 1.008 s | -4.2% | +0.3% |
+| incr | 342,329,056 | 342,329,878 | 1.626 s | 1.626 s | 0.0% | -2.9% |
+| rlib | 194,105,094 | 194,105,094 | 1.013 s | 1.006 s | -0.7% | -0.2% |
+| rmeta | 272,414,936 | 272,414,936 | 1.314 s | 1.228 s | -6.5% | +1.3% |
+| ar | 108,295,531 | 108,295,531 | 1.420 s | 1.422 s | +0.1% | +2.1% |
+
+Smaller exe/so: ELF section cuts now follow the file size, not its size after dedup.
+Warm changes under about 3% are within run-to-run noise.
+
 ## 2026-12-01 faster LZ coding (archive version 15, output byte-identical)
 
 The parser now builds the literal streams and every symbol count as it emits each match,

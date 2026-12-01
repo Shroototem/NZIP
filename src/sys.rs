@@ -282,6 +282,22 @@ pub fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<(
     }
 }
 
+/// Asks the kernel to start reading bytes [off, off + len) of `f` into the page cache in
+/// the background (Linux; elsewhere nothing).
+pub fn will_need(f: &std::fs::File, off: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_WILLNEED: i32 = 3;
+        // safety: plain syscall on an open descriptor; the result is only a hint
+        unsafe { posix_fadvise(f.as_raw_fd(), off as i64, len as i64, POSIX_FADV_WILLNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (f, off, len);
+}
 
 /// Writes the pieces one after another from `off` (no shared file position). On Unix the
 /// kernel copies straight from the pieces (pwritev); elsewhere they are joined in `buf` first.

@@ -197,11 +197,11 @@ struct SliceChunks {
 /// at the slice start; joining the slices in order, the real chain soon lands on one of
 /// the slice's boundaries, and from there on the slice's chunks are the real ones (the
 /// few before are keyed again).
-fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<Vec<(u64, u32)>>> {
+fn chunk_round(round: &[(usize, &Path, u64, u64)], threads: usize) -> Vec<io::Result<Vec<(u64, u32)>>> {
     let bits = avg_bits();
     let (min_chunk, max_chunk) = (1u64 << (bits - 2), 1u64 << (bits + 3));
     let mut jobs: Vec<(usize, u64, u64)> = Vec::new(); // (file in round, start, end)
-    for (k, &(_, _, size)) in round.iter().enumerate() {
+    for (k, &(_, _, _, size)) in round.iter().enumerate() {
         let mut s = 0;
         loop {
             let e = (s + SLICE).min(size);
@@ -213,7 +213,7 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
         }
     }
     let slices: Vec<io::Result<SliceChunks>> = crate::par::map(&jobs, threads, |&(k, s, e)| {
-        let (_, p, size) = round[k];
+        let (_, p, off, size) = round[k];
         let f = File::open(p)?;
         let b0 = s.saturating_sub(64);
         let b1 = (e + max_chunk).min(size);
@@ -221,7 +221,7 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
         thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let mut b = BUF.with(|x| std::mem::take(&mut *x.borrow_mut()));
         b.resize((b1 - b0) as usize, 0);
-        read_at(&f, &mut b, b0)?;
+        read_at(&f, &mut b, off + b0)?;
         // candidates in (s, b1]
         let mut cands = Vec::with_capacity(((b1 - s) >> bits) as usize * 2 + 8);
         gear_cands(&b, (s - b0) as usize, bits, b0, &mut cands);
@@ -245,7 +245,7 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
     // join each file's slices in order
     let mut out: Vec<io::Result<Vec<(u64, u32)>>> = Vec::with_capacity(round.len());
     let mut si = slices.into_iter();
-    for (k, &(_, p, size)) in round.iter().enumerate() {
+    for (k, &(_, p, off, size)) in round.iter().enumerate() {
         let n = jobs.iter().filter(|j| j.0 == k).count();
         let mine: Vec<io::Result<SliceChunks>> = si.by_ref().take(n).collect();
         out.push((|| {
@@ -277,7 +277,7 @@ fn chunk_round(round: &[(usize, &Path, u64)], threads: usize) -> Vec<io::Result<
                         None => f.insert(File::open(p)?),
                     };
                     let mut buf = vec![0u8; (end - at) as usize];
-                    read_at(fh, &mut buf, at)?;
+                    read_at(fh, &mut buf, off + at)?;
                     keys.push((chunk_key(&buf), (end - at) as u32));
                     at = end;
                 }
@@ -375,8 +375,9 @@ const SHARDS: usize = 64;
 /// into rounds: every chunk meets the index in stream order either way.
 pub struct Dedup {
     shards: Vec<std::sync::Mutex<Index>>,
-    /// every file so far: (entry index, path, size), and its offset in the files' stream
-    files: Vec<(usize, std::path::PathBuf, u64)>,
+    /// every file so far: (entry index, path, offset in the file, length; a file too big
+    /// for one round comes in several parts), and its offset in the files' stream
+    files: Vec<(usize, std::path::PathBuf, u64, u64)>,
     starts: Vec<u64>,
     total: u64,
     t0: std::time::Instant,
@@ -392,15 +393,15 @@ impl Dedup {
         Dedup { shards, files: Vec::new(), starts: Vec::new(), total: 0, t0: std::time::Instant::now(), tchunk: 0.0 }
     }
 
-    /// The pieces of the next files (entry index, path, size; in stream order), for each
-    /// file that has at least one copy. Copies only point at pieces that stay literal in
+    /// The pieces of the next files (entry index, path, offset, length: a whole file or a
+    /// part of one; in stream order), for each that has at least one copy. Copies only point at pieces that stay literal in
     /// their file, earlier in the stream.
-    pub fn round(&mut self, round: &[(usize, &Path, u64)], threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
+    pub fn round(&mut self, round: &[(usize, &Path, u64, u64)], threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
         let o0 = self.files.len();
         for f in round {
             self.starts.push(self.total);
-            self.total += f.2;
-            self.files.push((f.0, f.1.to_path_buf(), f.2));
+            self.total += f.3;
+            self.files.push((f.0, f.1.to_path_buf(), f.2, f.3));
         }
         let (files, starts, shards, t0) = (&self.files, &self.starts, &self.shards, self.t0);
         let shard_of = |key: u64| ((key >> 34) as usize) & (SHARDS - 1);
@@ -489,7 +490,7 @@ impl Dedup {
                     pos1 => {
                         let pos = pos1 - 1;
                         let sf = starts.partition_point(|&x| x <= pos) - 1;
-                        push_copy(&mut segs, files[sf].0, pos - starts[sf], len);
+                        push_copy(&mut segs, files[sf].0, files[sf].2 + pos - starts[sf], len);
                     }
                 }
             }
@@ -499,8 +500,7 @@ impl Dedup {
             for g in segs {
                 match g {
                     Seg::Copy { src, off, len } => {
-                        let sf = files.partition_point(|f| f.0 < src);
-                        if sf == fi && len < SELF_MIN {
+                        if src == files[fi].0 && len < SELF_MIN {
                             push_lit(&mut kept, len);
                         } else {
                             push_copy(&mut kept, src, off, len);
@@ -556,7 +556,7 @@ impl Dedup {
                         open.insert(e, File::open(path_of(e)).map_err(|x| (fi, x))?);
                     }
                 }
-                let same = same_at(&open[&own], at, &open[&src], off, len, &mut scratch).map_err(|x| (fi, x))?;
+                let same = same_at(&open[&own], files[fi].2 + at, &open[&src], off, len, &mut scratch).map_err(|x| (fi, x))?;
                 r.push(same);
             }
             Ok(r)
@@ -634,7 +634,7 @@ mod tests {
         let q = p.with_extension("small");
         std::fs::write(&q, &v[..300_000]).unwrap();
         let b = super::chunk_file(&q, 300_000).unwrap();
-        let round = [(0, p.as_path(), v.len() as u64), (1, q.as_path(), 300_000), (2, p.as_path(), v.len() as u64)];
+        let round = [(0, p.as_path(), 0, v.len() as u64), (1, q.as_path(), 0, 300_000), (2, p.as_path(), 0, v.len() as u64)];
         let r = super::chunk_round(&round, 4);
         assert!(r[0].as_ref().unwrap() == &a && r[1].as_ref().unwrap() == &b && r[2].as_ref().unwrap() == &a);
         let _ = std::fs::remove_file(&q);
