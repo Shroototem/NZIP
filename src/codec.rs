@@ -5,10 +5,19 @@ pub fn entropy_milli(data: &[u8]) -> u32 {
     if data.is_empty() {
         return 0;
     }
-    let mut h = [0u32; 256];
-    for &b in data {
-        h[b as usize] += 1;
+    // four tables: a run of one byte value would wait on its own count every byte
+    let mut t = [[0u32; 256]; 4];
+    let mut w = data.chunks_exact(4);
+    for c in &mut w {
+        t[0][c[0] as usize] += 1;
+        t[1][c[1] as usize] += 1;
+        t[2][c[2] as usize] += 1;
+        t[3][c[3] as usize] += 1;
     }
+    for &b in w.remainder() {
+        t[0][b as usize] += 1;
+    }
+    let h: [u32; 256] = std::array::from_fn(|i| t[0][i] + t[1][i] + t[2][i] + t[3][i]);
     // integer log2 approximation in 1/1024 units, deterministic
     let n = data.len() as u64;
     let mut bits: u64 = 0;

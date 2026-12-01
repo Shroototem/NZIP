@@ -217,6 +217,27 @@ pub fn map<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + 
     with_token(|| map_held(items, threads, f))
 }
 
+/// `map` without CPU tokens: for short work a writer waits on (packing bundle blocks again
+/// on extraction), which would otherwise queue behind the decoders holding every token
+/// while they wait on that writer.
+pub fn map_free<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let n = items.len();
+    if threads <= 1 || n <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<U>> = (0..n).map(|_| None).collect();
+    let slots: Vec<Mutex<&mut Option<U>>> = out.iter_mut().map(Mutex::new).collect();
+    let run = |_helper: bool| drain(&next, n, false, |i| **slots[i].lock().unwrap() = Some(f(&items[i])));
+    {
+        let mut h = pool::Helpers::start(&run, threads.min(n) - 1);
+        run(false);
+        h.join();
+    }
+    drop(slots);
+    out.into_iter().map(|o| o.unwrap()).collect()
+}
+
 fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     let n = items.len();
     if n == 0 {

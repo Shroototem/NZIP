@@ -24,7 +24,7 @@ nzip --info                                   show detected hardware
 ## How it works
 
 ```
-folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + Huffman ─► archive
+folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + Huffman / range coder ─► archive
 ```
 
 1. **Planning.** Folders are ordered by extension and file name and planned in rounds
@@ -35,10 +35,12 @@ folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + 
    Blocks are filled with whole files and cut where the file type changes.
 2. **LZ.** Each 4 MB block is parsed by a hash-chain-free match finder (5- and 8-byte
    hashes with check bits, three repeat distances, two lazy steps) on its own core.
-3. **Coding.** Matches are joint Huffman tokens (literal run, length, distance kind) with
-   tables picked by the previous match and its literal run; literals use tables picked by
-   the previous byte, and the first literals after a match are coded as differences from
-   the byte the match pointed at. Four literal streams decode side by side.
+3. **Coding.** Matches (literal run, repeat or new distance, length) are coded bit by bit
+   with a range coder whose probabilities adapt as the block goes, in contexts of the
+   previous match, its literal run and the position in the data (fixed-size records line
+   up); literals use Huffman tables picked by the previous byte, and the first literals
+   after a match are coded as differences from the byte the match pointed at. Four
+   literal streams decode side by side.
 4. **Random-looking data** (JPEG, MP4, deflated zip entries) is scanned only for long
    repeats (the same zip entry in two jars) and otherwise stored at memcpy speed.
 

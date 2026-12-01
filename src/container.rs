@@ -18,7 +18,7 @@ use crate::par;
 use std::io::{self, Read, Seek, Write};
 
 pub const MAGIC: &[u8; 4] = b"NZIP";
-pub const VERSION: u8 = 16;
+pub const VERSION: u8 = 18;
 pub const FLAG_DIR: u8 = 1;
 
 const KIND_END: u8 = 0;

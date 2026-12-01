@@ -21,6 +21,11 @@
 //!   kind 4 = more pieces of the previous round's last file, no path, extra = count:varint
 //!            pieces (as kind 3, copies counted back from that file's index); it does not
 //!            count as an entry of its own
+//!   kind 5 = Unity bundle stored with its LZ4 blocks unpacked (unity.rs), extra =
+//!            size:varint stream_len:varint layout (see unity::Map::put) count:varint
+//!            pieces (as kind 3, over its stream bytes; no copies from itself). Unpacking
+//!            packs the blocks again. Copies from it are of its stream bytes (read back
+//!            by unpacking its blocks again); a duplicate of it copies the file.
 //! ```
 
 use crate::container::{read_varint, write_varint};
@@ -103,10 +108,12 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     }
     let mut out: Vec<Entry> = parts.into_iter().flatten().collect();
     // folders first; files by extension, then by name (copies of one file in different
-    // folders sit side by side), then by path (so the order never depends on the threads)
+    // folders sit side by side), then by path (so the order never depends on the
+    // threads); files without an extension last (mostly Unity bundles: rebuilding them
+    // when unpacking takes cores, which first would hold back the big data files)
     let name = |e: &Entry| e.rel.rsplit_once('/').map_or(e.rel.as_str(), |(_, n)| n).to_string();
     let ext = |e: &Entry| e.rel.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
-    out.sort_by_cached_key(|e| (!e.dir, ext(e), name(e), e.rel.clone()));
+    out.sort_by_cached_key(|e| { let x = ext(e); (!e.dir, !e.dir && x.is_empty(), x, name(e), e.rel.clone()) });
     Ok(out)
 }
 
@@ -136,11 +143,11 @@ fn list_dir(root: &Path, d: &Path, skip: &Option<(std::ffi::OsString, PathBuf)>,
 
 /// The manifest of entries `a..b` (one round; indices stay global across rounds).
 /// `dup` and `segs`: per entry, the earlier entry with the same bytes, and the pieces.
-fn manifest(entries: &[Entry], dup: &[Option<usize>], segs: &[Option<Vec<Seg>>], a: usize, b: usize) -> Vec<u8> {
+fn manifest(entries: &[Entry], dup: &[Option<usize>], segs: &[Option<Vec<Seg>>], maps: &[Option<Arc<crate::unity::Map>>], a: usize, b: usize) -> Vec<u8> {
     let mut m = Vec::new();
     write_varint(&mut m, (b - a) as u64);
     for (i, e) in entries.iter().enumerate().take(b).skip(a) {
-        m.push(if e.dir { 1 } else if dup[i].is_some() { 2 } else if segs[i].is_some() { 3 } else { 0 });
+        m.push(if e.dir { 1 } else if dup[i].is_some() { 2 } else if maps[i].is_some() { 5 } else if segs[i].is_some() { 3 } else { 0 });
         write_varint(&mut m, e.rel.len() as u64);
         m.extend_from_slice(e.rel.as_bytes());
         match (e.dir, dup[i]) {
@@ -148,7 +155,11 @@ fn manifest(entries: &[Entry], dup: &[Option<usize>], segs: &[Option<Vec<Seg>>],
             (false, Some(k)) => write_varint(&mut m, k as u64),
             (false, None) => {
                 write_varint(&mut m, e.size);
-                if let Some(segs) = &segs[i] {
+                if let Some(map) = &maps[i] {
+                    write_varint(&mut m, map.xs);
+                    map.put(&mut m);
+                    put_pieces(&mut m, i, segs[i].as_deref().unwrap_or(&[Seg::Lit(map.xs)]));
+                } else if let Some(segs) = &segs[i] {
                     put_pieces(&mut m, i, segs);
                 }
             }
@@ -431,7 +442,9 @@ impl RoundMem {
         };
         let mut buf = spare.unwrap_or_else(|| {
             // fresh memory from the OS is already zero: no pass to clear it
-            vec![0u8; len]
+            let mut v = vec![0u8; len];
+            crate::sys::huge_pages(&mut v);
+            v
         });
         // every byte is read into before it is used: old bytes need no zeroing
         if buf.len() >= len {
@@ -442,11 +455,12 @@ impl RoundMem {
         RoundMem { buf, held: false }
     }
     /// Keeps it for the compressor if the RAM budget allows (else its bytes are read from
-    /// the files again, as they are in the page cache or on disk).
-    fn keep(&mut self) -> bool {
+    /// the files again, as they are in the page cache or on disk). `force`: kept anyway
+    /// (it holds bytes no file has: unpacked bundles).
+    fn keep(&mut self, force: bool) -> bool {
         let n = self.buf.len() as u64;
         let budget = crate::sys::mem_budget() / 8;
-        if HELD.fetch_add(n, Ordering::AcqRel) + n <= budget {
+        if HELD.fetch_add(n, Ordering::AcqRel) + n <= budget || force {
             self.held = true;
         } else {
             HELD.fetch_sub(n, Ordering::AcqRel);
@@ -615,8 +629,9 @@ impl std::ops::Deref for MemSlice {
 /// to an earlier file become duplicates (only files that share a size are read; every
 /// match is confirmed byte by byte), repeated pieces become copies (dedup.rs), then the
 /// round's manifest and literal bytes are added. Returns the bytes left out of the stream
-/// (duplicate files, repeated pieces); an error ends the plan and reaches the compressor.
-pub fn plan_folder(entries: Vec<Entry>, threads: usize, plan: &Plan) -> (u64, u64) {
+/// (duplicate files, repeated pieces) and the bytes unpacked bundles added to it; an error
+/// ends the plan and reaches the compressor.
+pub fn plan_folder(entries: Vec<Entry>, threads: usize, plan: &Plan) -> (u64, u64, u64) {
     let r = plan_rounds(&entries, threads, plan);
     let mut st = plan.st.lock().unwrap();
     st.done = true;
@@ -624,7 +639,7 @@ pub fn plan_folder(entries: Vec<Entry>, threads: usize, plan: &Plan) -> (u64, u6
         st.err = Some((e.kind(), e.to_string()));
     }
     plan.cv.notify_all();
-    r.unwrap_or((0, 0))
+    r.unwrap_or((0, 0, 0))
 }
 
 /// File bytes the read-ahead starts out keeping requested past the end of the round being
@@ -691,7 +706,7 @@ const READ_AHEAD_THREADS: usize = 8;
 /// The loader reads and chunks the next round while the planner looks up and checks this
 /// one (the planner used to wait for each round's reads; for files that are mostly copies
 /// it is all the work there is).
-fn plan_rounds(entries: &[Entry], threads: usize, plan: &Plan) -> io::Result<(u64, u64)> {
+fn plan_rounds(entries: &[Entry], threads: usize, plan: &Plan) -> io::Result<(u64, u64, u64)> {
     let ra = Ahead::default();
     let files: Vec<(PathBuf, u64)> =
         if cfg!(target_os = "linux") { entries.iter().filter(|e| !e.dir && e.size > 0).map(|e| (e.path.clone(), e.size)).collect() } else { Vec::new() };
@@ -758,6 +773,9 @@ struct Loaded {
     /// the files that go to dedup (indices into `at`), and their chunks
     ded: Vec<usize>,
     chunks: Vec<Vec<(u64, u32)>>,
+    /// Unity bundles stored unpacked: (entry, layout); `at` and `mem` hold their unpacked
+    /// bytes
+    packed: Vec<(usize, Arc<crate::unity::Map>)>,
 }
 
 /// Reads files' bytes ((entry, offset, length, position) as in `Loaded::at`) into one
@@ -797,6 +815,74 @@ fn load(entries: &[Entry], at: &[(usize, u64, u64, usize)], total: usize) -> io:
         return Err(e);
     }
     Ok((mem, missed.into_inner()))
+}
+
+/// A file's bytes in a round: (entry, offset in the file, length, position in memory).
+type FileAt = (usize, u64, u64, usize);
+/// A bundle to unpack: (file in the round, layout, its blocks with their file offsets).
+type Bundle = (usize, crate::unity::Map, Vec<(usize, crate::unity::Blk)>);
+
+/// The round's bytes with bundles `cand` unpacked (entry in round, layout, blocks), and
+/// where each file now sits; or the bundles whose blocks do not pack back exactly. The
+/// blocks unpack in parallel straight into place, and the other files are copied there.
+fn unpack_round(buf: &[u8], at: &[FileAt], cand: &[Bundle], threads: usize) -> Result<(RoundMem, Vec<FileAt>), Vec<usize>> {
+    let grow: usize = cand.iter().map(|(k, m, _)| (m.xs - at[*k].2) as usize).sum();
+    let mut m2 = RoundMem::new(at.iter().map(|x| x.2 as usize).sum::<usize>() + grow);
+    let mut at2 = Vec::with_capacity(at.len());
+    // jobs: (entry in round, source bytes, packed block?, output length)
+    let mut jobs: Vec<(usize, &[u8], Option<bool>, usize)> = Vec::new();
+    let mut q = cand.iter().peekable();
+    let mut pos = 0usize;
+    for (k, &(i, _, len, p)) in at.iter().enumerate() {
+        let file = &buf[p..p + len as usize];
+        match q.peek() {
+            Some((j, m, blocks)) if *j == k => {
+                q.next();
+                let st = m.start as usize;
+                jobs.push((k, &file[..st], None, st));
+                let mut end = st;
+                for &(off, b) in blocks {
+                    jobs.push((k, &file[off..off + b.c as usize], Some(b.lz), b.u as usize));
+                    end = off + b.c as usize;
+                }
+                jobs.push((k, &file[end..], None, file.len() - end));
+                at2.push((i, 0, m.xs, pos));
+                pos += m.xs as usize;
+            }
+            _ => {
+                // in steps, so big files copy on several threads
+                for c in file.chunks(4 << 20) {
+                    jobs.push((k, c, None, c.len()));
+                }
+                at2.push((i, 0, len, pos));
+                pos += len as usize;
+            }
+        }
+    }
+    let mut rest = &mut m2.buf[..];
+    let mut work = Vec::with_capacity(jobs.len());
+    for &(k, src, lz, n) in &jobs {
+        let (a, b) = rest.split_at_mut(n);
+        rest = b;
+        work.push((k, src, lz, std::sync::Mutex::new(a)));
+    }
+    let ok = crate::par::map(&work, threads, |(_, src, lz, dst)| {
+        let mut dst = dst.lock().unwrap();
+        match lz {
+            Some(lz) => crate::unity::unpack_block(src, *lz, &mut dst),
+            None => {
+                dst.copy_from_slice(src);
+                true
+            }
+        }
+    });
+    let mut bad: Vec<usize> = work.iter().zip(ok).filter(|(_, ok)| !ok).map(|(w, _)| w.0).collect();
+    if bad.is_empty() {
+        Ok((m2, at2))
+    } else {
+        bad.dedup();
+        Err(bad)
+    }
 }
 
 /// The loader: cuts the folder into rounds, reads each into memory, finds the files equal
@@ -859,7 +945,7 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
                     a = i + 1;
                     None
                 };
-                Loaded { a: i, b: i + 1, part: Some((off, len)), mem, at, dups: Vec::new(), ded: vec![0], chunks }
+                Loaded { a: i, b: i + 1, part: Some((off, len)), mem, at, dups: Vec::new(), ded: vec![0], chunks, packed: Vec::new() }
             } else {
                 if a >= entries.len() {
                     return Ok(());
@@ -895,7 +981,7 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
                         continue;
                     }
                     read += bytes;
-                    let ld = Loaded { a, b, part: None, mem: RoundMem::new(0), at: Vec::new(), dups, ded: Vec::new(), chunks: Vec::new() };
+                    let ld = Loaded { a, b, part: None, mem: RoundMem::new(0), at: Vec::new(), dups, ded: Vec::new(), chunks: Vec::new(), packed: Vec::new() };
                     a = b;
                     ld
                 } else {
@@ -937,14 +1023,77 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
                         }
                     }
                     dups.sort_unstable();
-                    // the rest are chunked for dedup
-                    let ded: Vec<usize> = (0..at.len()).filter(|&k| at[k].2 >= crate::dedup::MIN_FILE && dups.binary_search_by_key(&at[k].0, |d| d.0).is_err()).collect();
-                    let slices: Vec<&[u8]> = ded.iter().map(|&k| data(k)).collect();
-                    let chunks = crate::dedup::chunk(&slices, threads);
+                    let is_dup = |i: usize| dups.binary_search_by_key(&i, |d| d.0).is_ok();
+                    // the files that go to dedup (unpacked bundles by their stream bytes), and
+                    // their chunks
+                    let chunked = |mem: &RoundMem, at: &[(usize, u64, u64, usize)]| {
+                        let ded: Vec<usize> = (0..at.len()).filter(|&k| at[k].2 >= crate::dedup::MIN_FILE && !is_dup(at[k].0)).collect();
+                        let slices: Vec<&[u8]> = ded.iter().map(|&k| &mem.buf[at[k].3..at[k].3 + at[k].2 as usize]).collect();
+                        let chunks = crate::dedup::chunk(&slices, threads);
+                        (ded, chunks)
+                    };
+                    // Unity bundles whose blocks pack back exactly: stored unpacked
+                    let mut cand: Vec<Bundle> = (0..at.len())
+                        .filter(|&k| !is_dup(at[k].0) && crate::unity::looks(data(k)))
+                        .filter_map(|k| crate::unity::plan(data(k)).map(|(m, b)| (k, m, b)))
+                        .collect();
                     read += bytes;
-                    let ld = Loaded { a, b, part: None, mem, at, dups, ded, chunks };
-                    a = b;
-                    ld
+                    if cand.is_empty() {
+                        let (ded, chunks) = chunked(&mem, &at);
+                        let ld = Loaded { a, b, part: None, mem, at, dups, ded, chunks, packed: Vec::new() };
+                        a = b;
+                        ld
+                    } else {
+                        // unpacked, the round may be several times its size: it goes on in
+                        // rounds of about ROUND_BYTES of stream bytes, each unpacked when it is
+                        // next, so planning and packing start as soon as without bundles
+                        let mut groups: Vec<usize> = vec![0]; // first file (in `at`) of each
+                        let mut acc = 0u64;
+                        let mut q = cand.iter().peekable();
+                        for k in 0..at.len() {
+                            let len = match q.peek() {
+                                Some(c) if c.0 == k => q.next().unwrap().1.xs,
+                                _ => at[k].2,
+                            };
+                            if acc > 0 && acc + len > ROUND_BYTES {
+                                groups.push(k);
+                                acc = 0;
+                            }
+                            acc += len;
+                        }
+                        groups.push(at.len());
+                        let mut cand = cand.drain(..).peekable();
+                        let mut last = None;
+                        for g in 0..groups.len() - 1 {
+                            let (k0, k1) = (groups[g], groups[g + 1]);
+                            let (ga, gb) = (if g == 0 { a } else { at[k0].0 }, if k1 == at.len() { b } else { at[k1].0 });
+                            let sub = &at[k0..k1];
+                            let mut gc = Vec::new();
+                            while let Some(c) = cand.next_if(|c| c.0 < k1) {
+                                gc.push((c.0 - k0, c.1, c.2));
+                            }
+                            let (m2, at2) = loop {
+                                match unpack_round(&mem.buf, sub, &gc, threads) {
+                                    Ok(r) => break r,
+                                    // a bundle that does not pack back exactly stays as it is
+                                    Err(bad) => gc.retain(|c| !bad.contains(&c.0)),
+                                }
+                            };
+                            let packed = gc.into_iter().map(|(k, m, _)| (sub[k].0, Arc::new(m))).collect();
+                            let (ded, chunks) = chunked(&m2, &at2);
+                            let gd: Vec<(usize, usize)> = dups.iter().copied().filter(|d| (ga..gb).contains(&d.0)).collect();
+                            let ld = Loaded { a: ga, b: gb, part: None, mem: m2, at: at2, dups: gd, ded, chunks, packed };
+                            if g + 2 < groups.len() {
+                                if tx.send(Ok(ld)).is_err() {
+                                    return Ok(()); // the planner stopped
+                                }
+                            } else {
+                                last = Some(ld);
+                            }
+                        }
+                        a = b;
+                        last.unwrap()
+                    }
                 }
             };
             if tx.send(Ok(ld)).is_err() {
@@ -962,12 +1111,14 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
 /// the round's manifest and literal bytes go into the plan. Returns the bytes left out of
 /// the stream (duplicate files, repeated pieces); an error ends the plan and reaches the
 /// compressor.
-fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Receiver<io::Result<Loaded>>) -> io::Result<(u64, u64)> {
+fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Receiver<io::Result<Loaded>>) -> io::Result<(u64, u64, u64)> {
     let est = entries.iter().filter(|e| !e.dir && e.size >= crate::dedup::MIN_FILE).map(|e| e.size).sum();
     let mut dedup = crate::dedup::Dedup::new(est);
     let mut dup: Vec<Option<usize>> = vec![None; entries.len()];
     let mut segs: Vec<Option<Vec<Seg>>> = vec![None; entries.len()];
-    let (mut dup_bytes, mut rep_bytes) = (0u64, 0u64);
+    // layout of each unpacked bundle
+    let mut maps: Vec<Option<Arc<crate::unity::Map>>> = vec![None; entries.len()];
+    let (mut dup_bytes, mut rep_bytes, mut grown) = (0u64, 0u64, 0u64);
     let ext = |e: &Entry| e.rel.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
     let mut prev: (Option<String>, bool) = (None, false);
     let copied = |s: &Option<Vec<Seg>>| -> u64 { s.iter().flatten().map(|g| if matches!(g, Seg::Copy { .. }) { g.len() } else { 0 }).sum() };
@@ -977,6 +1128,10 @@ fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Rece
             break;
         }
         let mut skipped = 0u64;
+        for (i, m) in &ld.packed {
+            grown += m.xs - entries[*i].size;
+            maps[*i] = Some(m.clone());
+        }
         for &(j, i) in &ld.dups {
             dup[j] = Some(i);
             dup_bytes += entries[j].size;
@@ -988,7 +1143,8 @@ fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Rece
         } else {
             let files: Vec<(usize, &Path, u64, u64)> = ld.ded.iter().map(|&k| (ld.at[k].0, entries[ld.at[k].0].path.as_path(), ld.at[k].1, ld.at[k].2)).collect();
             let data: Vec<&[u8]> = ld.ded.iter().map(|&k| &ld.mem.buf[ld.at[k].3..ld.at[k].3 + ld.at[k].2 as usize]).collect();
-            dedup.round(&files, &data, std::mem::take(&mut ld.chunks), threads)?
+            let fmaps: Vec<Option<Arc<crate::unity::Map>>> = ld.ded.iter().map(|&k| maps[ld.at[k].0].clone()).collect();
+            dedup.round(&files, &data, &fmaps, std::mem::take(&mut ld.chunks), threads)?
         };
         let (at0, base) = {
             let st = plan.st.lock().unwrap();
@@ -1023,7 +1179,7 @@ fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Rece
             let mut ki = 0;
             for i in (ld.a..ld.b).filter(|&i| !entries[i].dir && dup[i].is_none()) {
                 let e = &entries[i];
-                let r = part_ranges(0, e.size, &segs[i]);
+                let r = part_ranges(0, maps[i].as_ref().map_or(e.size, |m| m.xs), &segs[i]);
                 file_cuts(e, ext(e), true, at, &r, &mut prev, &mut cuts);
                 while ki < ld.at.len() && ld.at[ki].0 < i {
                     ki += 1;
@@ -1035,12 +1191,12 @@ fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Rece
                 }
                 paths.push(e.path.clone());
             }
-            manifest(entries, &dup, &segs, ld.a, ld.b)
+            manifest(entries, &dup, &segs, &maps, ld.a, ld.b)
         };
         let lit_bytes: u64 = lits.iter().map(|x| x.2).sum();
         crate::progress::block(skipped);
         let mut st = plan.st.lock().unwrap();
-        let slot = if lit_bytes > 0 && ld.mem.keep() {
+        let slot = if lit_bytes > 0 && ld.mem.keep(!ld.packed.is_empty()) {
             st.mems.push(Some(Arc::new(std::mem::replace(&mut ld.mem, RoundMem::new(0)))));
             st.left.push(lit_bytes);
             (st.mems.len() - 1) as u32
@@ -1059,7 +1215,7 @@ fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Rece
         plan.cv.notify_all();
 
     }
-    Ok((dup_bytes, rep_bytes))
+    Ok((dup_bytes, rep_bytes, grown))
 }
 
 fn safe_join(root: &Path, rel: &str) -> io::Result<PathBuf> {
@@ -1074,8 +1230,11 @@ fn safe_join(root: &Path, rel: &str) -> io::Result<PathBuf> {
 enum Part {
     /// the next bytes of the stream
     Stream(u64),
-    /// bytes [off, off + len) of entry `src`: an earlier file, or this one
+    /// bytes [off, off + len) of entry `src`: an earlier file, or this one (the stream
+    /// bytes of an unpacked bundle)
     Copy(usize, u64, u64),
+    /// the whole file of entry `src`, an unpacked bundle, of `len` bytes
+    Raw(usize, u64),
 }
 
 
@@ -1083,7 +1242,15 @@ enum Part {
 struct Src {
     path: PathBuf,
     /// writes of this file still queued for the writer threads
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Pend>,
+}
+
+/// A file's writes still queued, and how far it is written: its writes go in order on one
+/// writer, so every byte below `done` is in the file.
+#[derive(Default)]
+struct Pend {
+    n: AtomicUsize,
+    done: AtomicU64,
 }
 
 /// An entry read from a manifest.
@@ -1091,6 +1258,8 @@ struct Seen {
     src: Arc<Src>,
     kind: u8,
     size: u64,
+    /// layout of an unpacked bundle (kind 5)
+    map: Option<Arc<crate::unity::Map>>,
     /// output position of the file's first byte (u64::MAX until the file is opened)
     start: u64,
 }
@@ -1111,13 +1280,102 @@ enum WPiece {
     /// bytes [off, off + len) of an earlier output file (or an earlier write of this one),
     /// read back by the writer once that file's writes are done
     File(Arc<Src>, u64, usize),
+    /// stream bytes [off, off + len) of an earlier unpacked bundle, read back by the writer
+    /// from the packed file once that is written (unity::Map::read)
+    Unp(Arc<Src>, Arc<crate::unity::Map>, u64, usize),
+    /// an unpacked bundle block, made of these pieces (`u` bytes), which the writer packs
+    /// again into the `c` bytes it came from
+    Pack(Vec<WPiece>, u32, u32),
 }
 
 impl WPiece {
+    /// Bytes it writes.
     fn len(&self) -> usize {
         match self {
-            WPiece::Mem(_, _, l) | WPiece::File(_, _, l) => *l,
+            WPiece::Mem(_, _, l) | WPiece::File(_, _, l) | WPiece::Unp(_, _, _, l) => *l,
+            WPiece::Pack(_, _, c) => *c as usize,
         }
+    }
+
+    /// Its first `k` bytes and the rest, if any (not for `Pack`).
+    fn split(self, k: usize) -> (WPiece, Option<WPiece>) {
+        let l = self.len();
+        if k >= l {
+            return (self, None);
+        }
+        match self {
+            WPiece::Mem(d, o, _) => (WPiece::Mem(d.clone(), o, k), Some(WPiece::Mem(d, o + k, l - k))),
+            WPiece::File(s, o, _) => (WPiece::File(s.clone(), o, k), Some(WPiece::File(s, o + k as u64, l - k))),
+            WPiece::Unp(s, m, o, _) => (WPiece::Unp(s.clone(), m.clone(), o, k), Some(WPiece::Unp(s, m, o + k as u64, l - k))),
+            WPiece::Pack(..) => unreachable!("a packed block is never split"),
+        }
+    }
+
+    /// Appends `p` to `list`, merged with the last piece when they are adjacent.
+    fn push(list: &mut Vec<WPiece>, p: WPiece) {
+        match (list.last_mut(), p) {
+            (Some(WPiece::Mem(d, o, l)), WPiece::Mem(e, po, pl)) if Arc::ptr_eq(d, &e) && *o + *l == po => *l += pl,
+            (Some(WPiece::File(s, o, l)), WPiece::File(t, po, pl)) if Arc::ptr_eq(s, &t) && *o + *l as u64 == po => *l += pl,
+            (Some(WPiece::Unp(s, _, o, l)), WPiece::Unp(t, _, po, pl)) if Arc::ptr_eq(s, &t) && *o + *l as u64 == po => *l += pl,
+            (_, p) => list.push(p),
+        }
+    }
+}
+
+/// Rebuilds an unpacked bundle (unity.rs) from the pieces of its stream bytes as they come:
+/// the header, stored blocks and tail as they are, each LZ4 block gathered into a `Pack`
+/// for a writer to pack again.
+struct Rebuild {
+    map: Arc<crate::unity::Map>,
+    /// stream bytes taken so far, the block being gathered and its pieces so far
+    x: u64,
+    blk: usize,
+    part: Vec<WPiece>,
+}
+
+impl Rebuild {
+    fn new(map: Arc<crate::unity::Map>) -> Rebuild {
+        Rebuild { map, x: 0, blk: 0, part: Vec::new() }
+    }
+
+    /// Takes the next piece of stream bytes, adding what to write to `out`.
+    fn feed(&mut self, p: WPiece, out: &mut Vec<WPiece>) -> io::Result<()> {
+        let mut p = Some(p);
+        while let Some(q) = p.take() {
+            // the region `x` is in: header, a block, or the tail
+            let (end, blk) = if self.x < self.map.start {
+                (self.map.start, None)
+            } else if let Some(b) = self.map.blocks.get(self.blk) {
+                (b.x + b.u as u64, Some(*b))
+            } else {
+                (self.map.xs, None)
+            };
+            let k = ((end - self.x) as usize).min(q.len());
+            if k == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad bundle in archive"));
+            }
+            let (a, rest) = q.split(k);
+            self.x += k as u64;
+            match blk {
+                Some(b) if b.lz => {
+                    WPiece::push(&mut self.part, a);
+                    if self.x == end {
+                        out.push(WPiece::Pack(std::mem::take(&mut self.part), b.u, b.c));
+                    }
+                }
+                _ => WPiece::push(out, a),
+            }
+            if blk.is_some() && self.x == end {
+                self.blk += 1;
+            }
+            p = rest;
+        }
+        Ok(())
+    }
+
+    /// Whether every stream byte and block came.
+    fn done(&self) -> bool {
+        self.x == self.map.xs && self.blk == self.map.blocks.len()
     }
 }
 
@@ -1133,6 +1391,8 @@ struct Cur {
     /// pieces gathered into the next write, and their total length
     list: Vec<WPiece>,
     len: usize,
+    /// an unpacked bundle being rebuilt
+    pack: Option<Rebuild>,
 }
 
 /// Bytes per write.
@@ -1144,7 +1404,7 @@ const MAKE_COST: u64 = 4096;
 struct Job {
     t: Arc<Target>,
     /// the file's count of queued writes
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Pend>,
     off: u64,
     list: Vec<WPiece>,
 }
@@ -1152,7 +1412,8 @@ struct Job {
 impl Job {
     /// The writing it takes: picks the least busy writer.
     fn cost(&self) -> u64 {
-        self.list.iter().map(|p| p.len() as u64).sum::<u64>() + MAKE_COST
+        // a bundle block is gathered and packed again: its unpacked bytes are the work
+        self.list.iter().map(|p| if let WPiece::Pack(_, u, _) = p { *u as u64 } else { p.len() as u64 }).sum::<u64>() + MAKE_COST
     }
 
     /// What it counts against the queue cap: decoded bytes it holds in memory. Bytes copied
@@ -1160,10 +1421,14 @@ impl Job {
     /// big file made of copies filled the queue for its writer while the other writers had
     /// nothing to do.
     fn held(&self) -> u64 {
-        self.list.iter().map(|p| match p {
-            WPiece::Mem(_, _, l) => *l as u64,
-            WPiece::File(_, _, l) => *l as u64 / 16,
-        }).sum::<u64>() + MAKE_COST
+        fn one(p: &WPiece) -> u64 {
+            match p {
+                WPiece::Mem(_, _, l) => *l as u64,
+                WPiece::Pack(list, ..) => list.iter().map(one).sum(),
+                WPiece::File(_, _, l) | WPiece::Unp(_, _, _, l) => *l as u64 / 16,
+            }
+        }
+        self.list.iter().map(one).sum::<u64>() + MAKE_COST
     }
 }
 
@@ -1211,9 +1476,16 @@ impl Target {
     }
 }
 
+// a bundle block being gathered to be packed again (on any thread)
+thread_local!(static PACK_RAW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+
 /// A writer thread's own buffers and the files it has open for reading back.
 struct Worker {
     back: Vec<u8>,
+    /// bundle blocks gathered and packed again, and the last block read back from a bundle
+    cache: crate::unity::SharedView,
+    /// threads to pack bundle blocks again on
+    threads: usize,
     gather: Vec<u8>,
     readers: Vec<(Arc<Src>, File)>,
     /// writes on their way to the disk (bounded, see disk.rs)
@@ -1242,37 +1514,117 @@ impl Worker {
         Ok(&self.readers.last().unwrap().1)
     }
 
+    /// Reads piece `p` (bytes copied from a file already written) into `buf`; `own`: the
+    /// job's file's count of queued writes (its earlier writes went first on this writer).
+    fn read_back(&mut self, p: &WPiece, own: &Arc<Pend>, buf: &mut [u8]) -> io::Result<()> {
+        let short = || io::Error::new(io::ErrorKind::InvalidData, "copy source is too short");
+        match p {
+            WPiece::File(s, off, _) => {
+                if !Arc::ptr_eq(&s.pending, own) {
+                    wait_written(&s.pending, *off + buf.len() as u64);
+                }
+                crate::sys::read_at(self.reader(s)?, buf, *off).map_err(|_| short())
+            }
+            WPiece::Unp(s, m, off, _) => {
+                if !Arc::ptr_eq(&s.pending, own) {
+                    wait_written(&s.pending, m.file_end(*off + buf.len() as u64));
+                }
+                let blank = crate::unity::SharedView { shared: self.cache.shared.clone(), packed: Vec::new() };
+                let mut cache = std::mem::replace(&mut self.cache, blank);
+                let r = self.reader(s).and_then(|f| m.read(f, *off, buf, &mut cache));
+                self.cache = cache;
+                r
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Runs one write job.
     fn run(&mut self, job: &Job) -> io::Result<()> {
         let Some(f) = job.t.get()? else { return Ok(()) };
         // bytes copied from files already written: read them back first
-        let back: usize = job.list.iter().map(|p| if let WPiece::File(_, _, l) = p { *l } else { 0 }).sum();
-        if back > 0 {
-            let mut buf = std::mem::take(&mut self.back);
-            buf.clear();
-            buf.resize(back, 0);
-            let mut at = 0;
-            for p in &job.list {
-                if let WPiece::File(s, off, l) = p {
-                    // an earlier write of this same file went before this job on this writer
-                    if !Arc::ptr_eq(&s.pending, &job.pending) {
-                        wait_written(&s.pending);
-                    }
-                    crate::sys::read_at(self.reader(s)?, &mut buf[at..at + l], *off)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "copy source is too short"))?;
-                    at += l;
-                }
-            }
-            self.back = buf;
-        }
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(job.list.len());
+        let back: usize = job.list.iter().map(|p| if let WPiece::File(..) | WPiece::Unp(..) = p { p.len() } else { 0 }).sum();
+        let mut buf = std::mem::take(&mut self.back);
+        buf.clear();
+        buf.resize(back, 0);
         let mut at = 0;
+        for p in &job.list {
+            if let WPiece::File(..) | WPiece::Unp(..) = p {
+                let l = p.len();
+                self.read_back(p, &job.pending, &mut buf[at..at + l])?;
+                at += l;
+            }
+        }
+        // bundle blocks: each gathered and packed again (on all threads) into exactly the
+        // bytes it came from
+        let blocks: Vec<(&Vec<WPiece>, u32, u32)> = job.list.iter().filter_map(|p| if let WPiece::Pack(l, u, c) = p { Some((l, *u, *c)) } else { None }).collect();
+        let shared = &self.cache.shared;
+        let own = &job.pending;
+        let packs: Vec<io::Result<Vec<u8>>> = crate::par::map_free(&blocks, self.threads, |&(list, u, c)| {
+            let bad = || io::Error::new(io::ErrorKind::InvalidData, "bundle block does not pack back to its size");
+            let short = || io::Error::new(io::ErrorKind::InvalidData, "copy source is too short");
+            PACK_RAW.with(|r| {
+                let mut raw = r.borrow_mut();
+                raw.clear();
+                raw.resize(u as usize, 0);
+                let mut view = crate::unity::SharedView { shared: shared.clone(), packed: Vec::new() };
+                let mut open: Option<(*const Src, File)> = None;
+                let mut o = 0;
+                for q in list {
+                    let l = q.len();
+                    if o + l > raw.len() {
+                        return Err(bad());
+                    }
+                    let dst = &mut raw[o..o + l];
+                    match q {
+                        WPiece::Mem(d, at, _) => dst.copy_from_slice(&d[*at..*at + l]),
+                        WPiece::File(s, off, _) | WPiece::Unp(s, _, off, _) => {
+                            let need = match q {
+                                WPiece::Unp(_, m, ..) => m.file_end(off + l as u64),
+                                _ => off + l as u64,
+                            };
+                            if !Arc::ptr_eq(&s.pending, own) {
+                                wait_written(&s.pending, need);
+                            }
+                            if open.as_ref().is_none_or(|x| x.0 != Arc::as_ptr(s)) {
+                                open = Some((Arc::as_ptr(s), File::open(&s.path)?));
+                            }
+                            let f = &open.as_ref().unwrap().1;
+                            match q {
+                                WPiece::Unp(_, m, ..) => m.read(f, *off, dst, &mut view)?,
+                                _ => crate::sys::read_at(f, dst, *off).map_err(|_| short())?,
+                            }
+                        }
+                        WPiece::Pack(..) => return Err(bad()),
+                    }
+                    o += l;
+                }
+                if o != u as usize {
+                    return Err(bad());
+                }
+                let mut b = Vec::with_capacity(c as usize + 16);
+                crate::unity::lz4_encode(&raw, &mut b);
+                if b.len() != c as usize {
+                    return Err(bad());
+                }
+                Ok(b)
+            })
+        });
+        let packs = packs.into_iter().collect::<io::Result<Vec<Vec<u8>>>>()?;
+        self.back = buf;
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(job.list.len());
+        let (mut at, mut pk) = (0, 0);
         for p in &job.list {
             match p {
                 WPiece::Mem(d, o, l) => parts.push(&d[*o..*o + *l]),
-                WPiece::File(_, _, l) => {
+                WPiece::File(..) | WPiece::Unp(..) => {
+                    let l = p.len();
                     parts.push(&self.back[at..at + l]);
                     at += l;
+                }
+                WPiece::Pack(..) => {
+                    parts.push(&packs[pk]);
+                    pk += 1;
                 }
             }
         }
@@ -1282,6 +1634,7 @@ impl Worker {
         crate::disk::admit();
         crate::sys::write_vec_at(f, &parts, job.off, &mut self.gather)?;
         let len: usize = parts.iter().map(|p| p.len()).sum();
+        job.pending.done.store(job.off + len as u64, Ordering::Release);
         self.behind.wrote(job.t.clone(), job.off, len as u64);
         Ok(())
     }
@@ -1311,8 +1664,9 @@ struct Writers {
 }
 
 impl Writers {
-    /// `n` threads; at most about `cap` bytes queued.
-    fn new(n: usize, cap: u64) -> Writers {
+    /// `n` threads; at most about `cap` bytes queued; bundle blocks pack on up to `threads`.
+    fn new(n: usize, cap: u64, threads: usize) -> Writers {
+        let blocks = Arc::new(crate::unity::Shared::new(crate::unity::SHARED_CAP()));
         let n = n.max(1);
         let sh = Arc::new(Shared {
             load: (0..n).map(|_| Default::default()).collect(),
@@ -1326,8 +1680,9 @@ impl Writers {
                 let (t, rx) = mpsc::channel::<Job>();
                 tx.push(t);
                 let sh = sh.clone();
+                let cache = crate::unity::SharedView { shared: blocks.clone(), packed: Vec::new() };
                 std::thread::Builder::new().name("nz-unpack".into()).spawn(move || {
-                    let mut me = Worker { back: Vec::new(), gather: Vec::new(), readers: Vec::new(), behind: crate::disk::Behind::new(crate::disk::IN_FLIGHT / n as u64) };
+                    let mut me = Worker { back: Vec::new(), cache, threads, gather: Vec::new(), readers: Vec::new(), behind: crate::disk::Behind::new(crate::disk::IN_FLIGHT / n as u64) };
                     while let Ok(job) = rx.recv() {
                         let (cost, held) = (job.cost(), job.held());
                         if sh.err.lock().unwrap().is_none()
@@ -1337,7 +1692,7 @@ impl Writers {
                         }
                         let pending = job.pending.clone();
                         drop(job);
-                        pending.fetch_sub(1, Ordering::Release);
+                        pending.n.fetch_sub(1, Ordering::Release);
                         sh.load[i].fetch_sub(cost, Ordering::Relaxed);
                         *sh.flight.lock().unwrap() -= held;
                         sh.room.notify_one();
@@ -1374,7 +1729,7 @@ impl Writers {
         *f += held;
         drop(f);
         self.sh.load[w].fetch_add(cost, Ordering::Relaxed);
-        job.pending.fetch_add(1, Ordering::Relaxed);
+        job.pending.n.fetch_add(1, Ordering::Relaxed);
         self.tx[w].send(job).map_err(|_| io::Error::other("writer stopped"))
     }
 
@@ -1403,7 +1758,7 @@ const FILE_QUEUE: u64 = 8 * crate::container::BLOCK_SIZE as u64;
 /// Output of a single-file archive: blocks go to a writer thread as positioned writes.
 pub struct FileSink {
     t: Arc<Target>,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Pend>,
     at: u64,
     w: Writers,
 }
@@ -1411,7 +1766,7 @@ pub struct FileSink {
 impl FileSink {
     pub fn new(f: File) -> FileSink {
         // one file: its writes take turns in the kernel, so one writer
-        FileSink { t: Target::open(f), pending: Arc::new(AtomicUsize::new(0)), at: 0, w: Writers::new(1, FILE_QUEUE) }
+        FileSink { t: Target::open(f), pending: Arc::new(Pend::default()), at: 0, w: Writers::new(1, FILE_QUEUE, 1) }
     }
 
     /// Waits for every write; the file is closed when this returns.
@@ -1446,10 +1801,11 @@ impl Write for FileSink {
     }
 }
 
-/// Waits until every queued write of a file is done.
-fn wait_written(p: &AtomicUsize) {
+/// Waits until the file's first `need` bytes are written (or nothing is queued for it).
+fn wait_written(p: &Pend, need: u64) {
     let mut spins = 0u32;
-    while p.load(Ordering::Acquire) > 0 {
+    // (once nothing is queued, a failed write is what left it short: the read finds out)
+    while p.done.load(Ordering::Acquire) < need && p.n.load(Ordering::Acquire) > 0 {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
@@ -1475,6 +1831,8 @@ pub struct Unpacker {
     cur: Option<Cur>,
     /// Bytes written by copying (duplicate files and repeated pieces; not in the stream).
     copied: u64,
+    /// Bytes unpacked bundles have more in the stream than in their files.
+    grown: u64,
     /// every entry so far (duplicates and copies point back at these)
     seen: Vec<Seen>,
     /// rounds read so far
@@ -1509,6 +1867,7 @@ impl Unpacker {
             files: Default::default(),
             cur: None,
             copied: 0,
+            grown: 0,
             seen: Vec::new(),
             rounds: 0,
             more: None,
@@ -1519,7 +1878,7 @@ impl Unpacker {
             cap,
             ids: 0,
             pos: 0,
-            w: Writers::new(writer_threads(threads), cap),
+            w: Writers::new(writer_threads(threads), cap, threads),
         }
     }
 
@@ -1542,7 +1901,7 @@ impl Unpacker {
                 let (me, mut at) = self.more.take().unwrap();
                 let size = self.seen[me].size;
                 let mut parts = VecDeque::new();
-                self.pieces(&mut r, me, &mut at, &mut parts)?;
+                self.pieces(&mut r, me, true, &mut at, &mut parts)?;
                 if at > size || (at < size && j + 1 != n) {
                     return Err(bad("pieces do not add up to the file size"));
                 }
@@ -1568,13 +1927,14 @@ impl Unpacker {
             let seen = &self.seen;
             let more = self.more;
             let src = |i: usize| match seen.get(i) {
-                Some(s) if (s.kind == 0 || s.kind == 3) && more.is_none_or(|m| m.0 != i) => Ok(s.size),
+                Some(s) if (s.kind == 0 || s.kind == 3 || s.kind == 5) && more.is_none_or(|m| m.0 != i) => Ok(s.size),
                 _ => Err(bad("bad copy source")),
             };
             let mut parts = VecDeque::new();
+            let mut map = None;
             let size = match k[0] {
                 1 => {
-                    let job = Job { t: Target::new(p.clone(), true), pending: Arc::new(AtomicUsize::new(0)), off: 0, list: Vec::new() };
+                    let job = Job { t: Target::new(p.clone(), true), pending: Arc::new(Pend::default()), off: 0, list: Vec::new() };
                     self.w.send(self.w.pick(), job)?;
                     0
                 }
@@ -1584,16 +1944,17 @@ impl Unpacker {
                     size
                 }
                 2 => {
-                    // a duplicate: the whole earlier file
+                    // a duplicate: the whole earlier file (of a bundle: its file, not its
+                    // stream bytes)
                     let i = read_varint(&mut r)? as usize;
                     let size = src(i)?;
-                    parts.push_back(Part::Copy(i, 0, size));
+                    parts.push_back(if seen[i].kind == 5 { Part::Raw(i, size) } else { Part::Copy(i, 0, size) });
                     size
                 }
                 3 => {
                     let size = read_varint(&mut r)?;
                     let mut at = 0u64;
-                    self.pieces(&mut r, me, &mut at, &mut parts)?;
+                    self.pieces(&mut r, me, true, &mut at, &mut parts)?;
                     // a file too big for one round goes on in the next one (it ends the round)
                     if at > size || (at < size && j + 1 != n) {
                         return Err(bad("pieces do not add up to the file size"));
@@ -1603,20 +1964,36 @@ impl Unpacker {
                     }
                     size
                 }
+                5 => {
+                    let size = read_varint(&mut r)?;
+                    let xs = read_varint(&mut r)?;
+                    if xs < size || xs > crate::unity::MAX_UNPACKED as u64 {
+                        return Err(bad("bad bundle in archive"));
+                    }
+                    map = Some(Arc::new(crate::unity::Map::get(&mut r, xs, size)?));
+                    let mut at = 0u64;
+                    self.pieces(&mut r, me, false, &mut at, &mut parts)?;
+                    if at != xs {
+                        return Err(bad("pieces do not add up to the file size"));
+                    }
+                    self.grown += xs - size;
+                    size
+                }
                 _ => return Err(bad("bad entry kind")),
             };
             if k[0] != 1 {
-                parts.retain(|q| !matches!(q, Part::Stream(0) | Part::Copy(_, _, 0)));
+                parts.retain(|q| !matches!(q, Part::Stream(0) | Part::Copy(_, _, 0) | Part::Raw(_, 0)));
                 self.files.push_back((me, parts));
             }
-            let src = Arc::new(Src { path: p, pending: Arc::new(AtomicUsize::new(0)) });
-            self.seen.push(Seen { src, kind: k[0], size, start: u64::MAX });
+            let src = Arc::new(Src { path: p, pending: Arc::new(Pend::default()) });
+            self.seen.push(Seen { src, kind: k[0], size, map, start: u64::MAX });
         }
         Ok(())
     }
 
-    /// Reads a count and that many pieces of entry `me`, which has `at` bytes so far.
-    fn pieces(&self, r: &mut io::Cursor<&[u8]>, me: usize, at: &mut u64, parts: &mut VecDeque<Part>) -> io::Result<()> {
+    /// Reads a count and that many pieces of entry `me`, which has `at` bytes so far
+    /// (`own`: may copy from itself).
+    fn pieces(&self, r: &mut io::Cursor<&[u8]>, me: usize, own: bool, at: &mut u64, parts: &mut VecDeque<Part>) -> io::Result<()> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         let count = read_varint(r)?;
         for _ in 0..count {
@@ -1627,13 +2004,15 @@ impl Unpacker {
             } else {
                 let back = read_varint(r)? as usize;
                 let off = read_varint(r)?;
-                let (from, have) = if back == 0 {
+                let (from, have) = if back == 0 && own {
                     // an earlier part of this same file
                     (me, *at)
                 } else {
-                    let i = me.checked_sub(back).ok_or_else(|| bad("bad copy source"))?;
+                    let i = me.checked_sub(back).filter(|_| back > 0).ok_or_else(|| bad("bad copy source"))?;
                     match self.seen.get(i) {
                         Some(s) if (s.kind == 0 || s.kind == 3) && self.more.is_none_or(|m| m.0 != i) => (i, s.size),
+                        // an unpacked bundle: its stream bytes
+                        Some(Seen { kind: 5, map: Some(m), .. }) => (i, m.xs),
                         _ => return Err(bad("bad copy source")),
                     }
                 };
@@ -1673,11 +2052,24 @@ impl Unpacker {
         Ok(())
     }
 
-    /// Counts `len` more bytes in the current file; seals a full write.
-    fn grow(&mut self, len: usize) -> io::Result<()> {
-        self.pos += len as u64;
+    /// Adds a piece of the current file's (stream) bytes to its next write (through the
+    /// rebuild for an unpacked bundle); seals a full write.
+    fn emit(&mut self, p: WPiece) -> io::Result<()> {
         let c = self.cur.as_mut().expect("a file is open");
-        c.len += len;
+        match c.pack.as_mut() {
+            None => {
+                c.len += p.len();
+                WPiece::push(&mut c.list, p);
+            }
+            Some(rb) => {
+                let mut out = Vec::new();
+                rb.feed(p, &mut out)?;
+                for q in out {
+                    c.len += q.len();
+                    WPiece::push(&mut c.list, q);
+                }
+            }
+        }
         if c.len >= CHUNK {
             self.seal()?;
         }
@@ -1698,12 +2090,8 @@ impl Unpacker {
                 h.0 += 1;
             }
         }
-        let c = self.cur.as_mut().expect("a file is open");
-        match c.list.last_mut() {
-            Some(WPiece::Mem(d, o, l)) if Arc::ptr_eq(d, data) && *o + *l == off => *l += len,
-            _ => c.list.push(WPiece::Mem(data.clone(), off, len)),
-        }
-        self.grow(len)
+        self.pos += len as u64;
+        self.emit(WPiece::Mem(data.clone(), off, len))
     }
 
     /// The first run of output bytes [g, end) when they are all in memory.
@@ -1721,7 +2109,8 @@ impl Unpacker {
         Some(j)
     }
 
-    /// Appends bytes [off, off + len) of entry `src` to the current file.
+    /// Appends bytes [off, off + len) of entry `src` to the current file (of an unpacked
+    /// bundle: its stream bytes).
     fn copy(&mut self, src: usize, off: u64, len: u64) -> io::Result<()> {
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad copy source");
         let g = self.seen[src].start.checked_add(off).ok_or_else(bad)?;
@@ -1746,21 +2135,37 @@ impl Unpacker {
         }
         // older: the writer reads it back from the file once that is written. From this
         // same file, the bytes must be in an earlier write (which goes first on its writer).
-        if self.cur.as_ref().is_some_and(|c| c.me == src && off + len > c.at) {
+        if self.cur.as_ref().is_some_and(|c| c.me == src && (c.pack.is_some() || off + len > c.at)) {
+            if self.cur.as_ref().unwrap().pack.is_some() {
+                return Err(bad());
+            }
             self.seal()?;
         }
         let s = self.seen[src].src.clone();
+        let map = self.seen[src].map.clone();
         let mut done = 0u64;
         while done < len {
             // in write-sized steps, so a writer's read-back buffer stays small
             let k = (len - done).min(CHUNK as u64) as usize;
             let o = off + done;
-            let c = self.cur.as_mut().expect("a file is open");
-            match c.list.last_mut() {
-                Some(WPiece::File(p, po, pl)) if Arc::ptr_eq(p, &s) && *po + *pl as u64 == o => *pl += k,
-                _ => c.list.push(WPiece::File(s.clone(), o, k)),
-            }
-            self.grow(k)?;
+            self.pos += k as u64;
+            self.emit(match &map {
+                Some(m) => WPiece::Unp(s.clone(), m.clone(), o, k),
+                None => WPiece::File(s.clone(), o, k),
+            })?;
+            done += k as u64;
+        }
+        Ok(())
+    }
+
+    /// Appends the whole file of entry `src`, an unpacked bundle (`len` bytes), read back
+    /// from its file as it is.
+    fn copy_file(&mut self, src: usize, len: u64) -> io::Result<()> {
+        let s = self.seen[src].src.clone();
+        let mut done = 0u64;
+        while done < len {
+            let k = (len - done).min(CHUNK as u64) as usize;
+            self.emit(WPiece::File(s.clone(), done, k))?;
             done += k as u64;
         }
         Ok(())
@@ -1776,10 +2181,18 @@ impl Unpacker {
                     self.copy(src, off, len)?;
                     self.copied += len;
                 }
+                Some(&Part::Raw(src, len)) => {
+                    c.parts.pop_front();
+                    self.copy_file(src, len)?;
+                    self.copied += len;
+                }
                 Some(Part::Stream(_)) => return Ok(()),
                 // its next pieces come with the next round
                 None if self.more.is_some_and(|m| m.0 == c.me) => return Ok(()),
                 None => {
+                    if c.pack.as_ref().is_some_and(|rb| !rb.done()) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad bundle in archive"));
+                    }
                     self.seal()?;
                     self.cur = None;
                     return Ok(());
@@ -1798,15 +2211,17 @@ impl Unpacker {
                 // an empty file: just create it
                 self.w.send(w, Job { t: f, pending: self.seen[i].src.pending.clone(), off: 0, list: Vec::new() })?;
             } else {
-                self.cur = Some(Cur { me: i, f, w, parts, at: 0, list: Vec::new(), len: 0 });
+                let pack = self.seen[i].map.clone().map(Rebuild::new);
+                self.cur = Some(Cur { me: i, f, w, parts, at: 0, list: Vec::new(), len: 0, pack });
                 self.run_copies()?;
             }
         }
         Ok(())
     }
 
-    /// Ends unpacking; returns the bytes written by copying (not decoded from the stream).
-    pub fn finish(mut self) -> io::Result<u64> {
+    /// Ends unpacking; returns the bytes written by copying (not decoded from the stream)
+    /// and the bytes unpacked bundles had more in the stream than in their files.
+    pub fn finish(mut self) -> io::Result<(u64, u64)> {
         if self.rounds == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "missing folder manifest"));
         }
@@ -1818,7 +2233,7 @@ impl Unpacker {
         self.held.clear();
         self.w.stop();
         self.w.check()?;
-        Ok(self.copied)
+        Ok((self.copied, self.grown))
     }
 }
 

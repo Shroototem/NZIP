@@ -17,6 +17,94 @@ CPU token (the old 4x tokenless decode workers were a max-mode leftover): obj 0.
 - Every archive was also extracted with `nzip -d` and compared with `diff -r`: all identical.
 - Sizes vs 7z: negative = smaller than 7z (better).
 
+## 2026-12-01 Adaptive sequence coding (archive version 18)
+
+Matches are now range coded with adaptive probabilities (src/seqc.rs: LZMA-style length
+and distance models; contexts = previous match kind, previous literal run, match position
+mod 8 for lengths and mod 4 for the kind). Literals stay Huffman. The goal is now speed
+equal to the drive first, then size: Magicraft sits on a SATA SSD (Samsung 870 EVO, btrfs
+zstd), where reading it cold takes 2.32 s and a plain copy to the SSD plus `sync` 3.6-4.2 s.
+
+| Magicraft | version 17 | version 18 |
+|---|---|---|
+| size | 644,569,059 | 628,483,984 (-2.5%) |
+| vs 7z | +13.1% | +10.3% |
+| compress, cold cache (median of 3) | 2.70 s | 2.70 s |
+| extract to the SSD + `sync` (median of 3) | 3.73 s | 3.68 s |
+| compress, warm (median of 5) | 1.58 s | 1.64 s |
+| extract to tmpfs, warm | 0.854 s | 0.917 s |
+| test `-t`, warm | 0.382 s | 0.58 s |
+
+Lodestone (files in page cache, median of 5; every set smaller, all pass `-t`):
+
+| Set | v17 size | v18 size | v17 s | v18 s |
+|---|---|---|---|---|
+| ar | 108,295,531 | 105,319,163 | 0.520 | 0.570 |
+| exe | 198,482,241 | 197,352,097 | 0.700 | 0.800 |
+| exebig | 237,471,825 | 235,567,717 | 0.770 | 0.900 |
+| incr | 342,329,878 | 341,494,190 | 0.670 | 0.770 |
+| jar | 479,044,830 | 479,039,933 | 0.530 | 0.550 |
+| media | 743,791,761 | 743,735,099 | 0.690 | 0.670 |
+| obj | 77,185,817 | 73,314,074 | 0.520 | 0.540 |
+| rlib | 194,105,094 | 188,616,413 | 0.630 | 0.700 |
+| rmeta | 272,413,962 | 267,480,452 | 0.690 | 0.770 |
+| so | 177,905,294 | 174,702,923 | 0.620 | 0.690 |
+| text | 27,951,794 | 27,633,444 | 0.260 | 0.300 |
+
+Measured and dropped:
+* LZMA-class size at this speed: an own LZMA1-format coder with an optimal parse reaches
+  566-569 MB on Magicraft's stream but needs hundreds of times nzip's CPU; GPU hash-sort
+  match finding (RTX 5060 Ti) spent more on candidate checks and transfers than nzip's
+  whole run.
+* Huge files last in the archive: compress -0.16 s, extract about +0.5 s.
+* Smaller rounds (64 / 32 MB): no faster, 32 MB +2.5% size.
+* Literal Huffman tables per section with a chosen context: -0.8%.
+* DXT texture plane split (from the Texture2D records): DXT5 -3.5%, DXT1 -7%, RGBA32
+  worse; about -1.1% overall, not done yet.
+* Position context for distance slots / low bits, faster adaptation: larger.
+
+## 2026-12-01 Unity bundles stored unpacked (archive version 17)
+
+Magicraft (a Unity game folder, 2,331,137,712 bytes, 498 files; the user's own 7z Ultra
+archive is the reference, 569,728,880 bytes). UnityFS bundles with LZ4 blocks are stored
+unpacked (manifest kind 5) when every block packs back byte for byte with the LZ4 1.9
+default encoder (checked at compress time); extraction rebuilds them. Unpacked bundle bytes
+take part in dedup and LZ like any other data. Files without an extension (mostly bundles)
+now sort after the others, so rebuilding them on extraction runs beside the big data files
+instead of delaying them.
+
+| Magicraft | before (b3274de) | now | 7z Ultra |
+|---|---|---|---|
+| size | 692,604,826 | 644,569,059 (-6.9%) | 569,728,880 |
+| vs 7z | +21.6% | +13.1% | |
+| compress (reported, median of 9) | 1.30 s | 1.39 s (+7%) | |
+| compress, bundles left packed | 1.30 s | 1.25 s (-4%), 692.6 MB | |
+| extract `-d` (median of 9) | 0.802 s | 0.825 s (+3%) | |
+| test `-t` (median of 9) | 0.350 s | 0.351 s | |
+
+Speed work in this round (output byte-identical everywhere):
+- gear hash loop for dedup chunking: with the shift in a register the loop ran out of
+  registers and kept one hash on the stack (store + load in its dependency chain every
+  byte); a constant shift and the rare candidate path out of line: 1.8 -> 2.1 GB/s.
+- `entropy_milli` counts into four tables (a run of one value no longer waits on its own
+  count).
+- the pack-back check no longer packs the block again: it runs the LZ4 coder's search and
+  checks each sequence it would write against the block's next one (match bytes are equal
+  by construction, so only the end of each match is checked). Same answer as packing again
+  on all 5,136 real blocks: 1.28 -> 1.68 GB/s.
+- lodestone sets: 2-6% faster compress, byte-identical.
+
+The remaining +7% is work unpacked bundles bring (user CPU 22.7 -> 25.2 s with the same
+build): the pack-back check, LZ4 decode, chunking and copying 484 MB more stream. LZ coding
+itself barely grows (unpacked bundle bytes code fast). Tried without gain: waking token
+waiters with a condvar instead of 200 us polls, more parallel page-cache reads (2/4/8),
+token-free bundle unpacking, per-block BC texture transforms (-0.8% on resources.assets.resS
+at best per 4 MB block, worse applied to the whole file), the Finder prefetch reuse.
+
+Not closed: the remaining 75 MB to 7z is mostly the BC texture file (resources.assets.resS,
+1.4 GB) and the programs, where LZMA's position-aware literal coding and BCJ2 win. Per-block
+literal context modes were estimated at about 3% of literal bytes overall.
+
 ## 2026-12-01 writer queue counts held memory (extraction)
 
 Counters in a recorded `-d` of the full lodestone archive (107.3 GB): the thread handing

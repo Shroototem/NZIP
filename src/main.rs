@@ -12,7 +12,9 @@ mod pool;
 #[cfg(feature = "tune")]
 mod prof;
 mod progress;
+mod seqc;
 mod sys;
+mod unity;
 
 use container::{FLAG_DIR, Options};
 use std::fs::File;
@@ -150,6 +152,7 @@ fn run(a: Args) -> io::Result<()> {
             disk::watch(guard.temp_path());
             let mut out = BufWriter::with_capacity(1 << 20, disk::Paced::new(file));
             let mut dup_bytes = 0u64;
+            let mut grown = 0u64;
             let st = if input.is_dir() {
                 // never pack the archive being written, wherever -o puts it
                 let entries = archive::scan(&input, Some(guard.temp_path()))?;
@@ -158,20 +161,24 @@ fn run(a: Args) -> io::Result<()> {
                 let total: u64 = entries.iter().map(|e| e.size).sum();
                 let bar = progress::start("compressing", total, a.progress);
                 let plan = archive::Plan::default();
-                let (st, (dups, rep)) = std::thread::scope(|sc| {
+                let (st, (dups, rep, more)) = std::thread::scope(|sc| {
                     let planner = std::thread::Builder::new().name("nz-plan".into()).spawn_scoped(sc, || archive::plan_folder(entries, opts.threads, &plan));
                     let st = container::compress(&plan, FLAG_DIR, &mut out, &opts);
                     if st.is_err() {
                         plan.stop();
                     }
-                    (st, planner.expect("spawn").join().unwrap_or((0, 0)))
+                    (st, planner.expect("spawn").join().unwrap_or((0, 0, 0)))
                 });
                 let st = st?;
                 drop(bar);
                 if opts.verbose {
                     eprintln!("  duplicate files: {dups} bytes; repeated pieces: {rep} bytes (copied, not compressed)");
+                    if more > 0 {
+                        eprintln!("  unpacked bundles: {more} bytes more in the stream");
+                    }
                 }
                 dup_bytes = dups + rep;
+                grown = more;
                 st
             } else {
                 let f = File::open(&input)?;
@@ -185,7 +192,7 @@ fn run(a: Args) -> io::Result<()> {
             guard.commit()?;
             let dt = t0.elapsed().as_secs_f64();
             // real input size: duplicate files count although they are stored once
-            let in_bytes = st.in_bytes + dup_bytes;
+            let in_bytes = st.in_bytes + dup_bytes - grown;
             eprintln!(
                 "{} -> {}: {} -> {} bytes ({:.3}%, {:.4} bpb) in {:.2}s, {:.2} MB/s [{} blocks (largest {} MB), {} threads]",
                 input.display(),
@@ -220,10 +227,11 @@ fn run(a: Args) -> io::Result<()> {
                     disk::watch(guard.temp_path());
                     let mut u = archive::Unpacker::new(guard.temp_path(), a.threads);
                     let n = container::decompress(&r, at, &h, &mut u, a.threads)?;
-                    let extra = u.finish()?;
+                    let (copied, grown) = u.finish()?;
                     check_len(n, h.total)?;
                     guard.commit()?;
-                    (n, extra)
+                    // output bytes: copied files and pieces count, bundles count packed
+                    (n, copied as i64 - grown as i64)
                 } else {
                     let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
                     disk::watch(guard.temp_path());
@@ -240,7 +248,7 @@ fn run(a: Args) -> io::Result<()> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("size mismatch: {n} != {}", h.total)));
             }
             let dt = t0.elapsed().as_secs_f64();
-            let all = n + extra;
+            let all = (n as i64 + extra) as u64;
             eprintln!("{}: {} bytes OK in {:.2}s, {:.2} MB/s", input.display(), all, dt, mb(all) / dt);
         }
         #[cfg(feature = "tune")]

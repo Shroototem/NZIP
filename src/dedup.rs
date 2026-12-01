@@ -138,42 +138,60 @@ fn chunk_file(p: &Path, size: u64) -> io::Result<Vec<(u64, u32)>> {
 /// lanes, each started 64 bytes early, run side by side (the hash is a serial chain of
 /// one shift and one add per byte) and give the same positions as one pass from b[0].
 fn gear_cands(b: &[u8], from: usize, bits: u32, base: u64, out: &mut Vec<u64>) {
+    // the shift as a constant: with it in a register the loop ran out of registers and
+    // kept a hash on the stack (a store and a load in its chain every byte)
+    match bits {
+        6 => gear_k::<58>(b, from, base, out),
+        7 => gear_k::<57>(b, from, base, out),
+        8 => gear_k::<56>(b, from, base, out),
+        9 => gear_k::<55>(b, from, base, out),
+        10 => gear_k::<54>(b, from, base, out),
+        11 => gear_k::<53>(b, from, base, out),
+        12 => gear_k::<52>(b, from, base, out),
+        _ => gear_k::<56>(b, from, base, out),
+    }
+}
+
+/// `gear_cands` for a hash that must have its top `64 - SH` bits zero.
+fn gear_k<const SH: u32>(b: &[u8], from: usize, base: u64, out: &mut Vec<u64>) {
     let g = |h: u64, c: u8| (h << 1).wrapping_add(GEAR[c as usize]);
     let warm = |p: usize| b[p.saturating_sub(64)..p].iter().fold(0u64, |h, &c| g(h, c));
     let q = (b.len() - from) / 4;
     let p = [from, from + q, from + 2 * q, from + 3 * q];
     let (mut h0, mut h1, mut h2, mut h3) = (warm(p[0]), warm(p[1]), warm(p[2]), warm(p[3]));
-    let mut v: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity((q >> bits) * 2 + 8));
-    let sh = 64 - bits;
-    let (l0, l1, l2, l3) = (&b[p[0]..p[0] + q], &b[p[1]..p[1] + q], &b[p[2]..p[2] + q], &b[p[3]..p[3] + q]);
+    let mut v: [Vec<u64>; 4] = std::array::from_fn(|_| Vec::with_capacity((q >> (64 - SH)) * 2 + 8));
+    let gt = GEAR.as_ptr();
+    let s0 = b[p[0]..].as_ptr();
     for j in 0..q {
-        h0 = g(h0, l0[j]);
-        h1 = g(h1, l1[j]);
-        h2 = g(h2, l2[j]);
-        h3 = g(h3, l3[j]);
-        if (h0 >> sh == 0) | (h1 >> sh == 0) | (h2 >> sh == 0) | (h3 >> sh == 0) {
-            let at = base + j as u64 + 1;
-            if h0 >> sh == 0 {
-                out.push(at + p[0] as u64);
-            }
-            if h1 >> sh == 0 {
-                v[0].push(at + p[1] as u64);
-            }
-            if h2 >> sh == 0 {
-                v[1].push(at + p[2] as u64);
-            }
-            if h3 >> sh == 0 {
-                v[2].push(at + p[3] as u64);
-            }
+        // safety: p[0] + j + 3q < p[3] + q <= b.len(), and a byte indexes the 256 entries
+        unsafe {
+            h0 = (h0 << 1).wrapping_add(*gt.add(*s0.add(j) as usize));
+            h1 = (h1 << 1).wrapping_add(*gt.add(*s0.add(j + q) as usize));
+            h2 = (h2 << 1).wrapping_add(*gt.add(*s0.add(j + 2 * q) as usize));
+            h3 = (h3 << 1).wrapping_add(*gt.add(*s0.add(j + 3 * q) as usize));
+        }
+        if (h0 >> SH == 0) | (h1 >> SH == 0) | (h2 >> SH == 0) | (h3 >> SH == 0) {
+            push4(&mut v, [h0, h1, h2, h3], base + (p[0] + j) as u64 + 1, q as u64, SH);
         }
     }
-    for x in v {
-        out.extend_from_slice(&x);
+    for x in &v {
+        out.extend_from_slice(x);
     }
     for (i, &c) in b.iter().enumerate().skip(p[3] + q) {
         h3 = g(h3, c);
-        if h3 >> sh == 0 {
+        if h3 >> SH == 0 {
             out.push(base + i as u64 + 1);
+        }
+    }
+}
+
+/// The lanes of `hs` at a candidate (lane k is `at + k * q`), out of the hot loop.
+#[cold]
+#[inline(never)]
+fn push4(v: &mut [Vec<u64>; 4], hs: [u64; 4], at: u64, q: u64, sh: u32) {
+    for k in 0..4 {
+        if hs[k] >> sh == 0 {
+            v[k].push(at + k as u64 * q);
         }
     }
 }
@@ -377,6 +395,10 @@ pub struct Dedup {
     /// for one round comes in several parts), and its offset in the files' stream
     files: Vec<(usize, std::path::PathBuf, u64, u64)>,
     starts: Vec<u64>,
+    /// the unpacked bundles so far, by entry: their offsets are in the expanded bytes
+    maps: HashMap<usize, std::sync::Arc<crate::unity::Map>>,
+    /// their blocks last unpacked to compare copies with
+    blocks: std::sync::Arc<crate::unity::Shared>,
     total: u64,
     t0: std::time::Instant,
 }
@@ -387,20 +409,27 @@ impl Dedup {
         // the index in shards by key: a chunk only meets earlier chunks with its own key, so
         // the shards run in parallel, each in stream order, with the same answers
         let shards = (0..SHARDS).map(|_| std::sync::Mutex::new(Index::new((est_total >> avg_bits()) / SHARDS as u64))).collect();
-        Dedup { shards, files: Vec::new(), starts: Vec::new(), total: 0, t0: std::time::Instant::now() }
+        Dedup { shards, files: Vec::new(), starts: Vec::new(), maps: HashMap::new(), blocks: std::sync::Arc::new(crate::unity::Shared::new(crate::unity::SHARED_CAP())), total: 0, t0: std::time::Instant::now() }
     }
 
     /// The pieces of the next files (entry index, path, offset, length: a whole file or a
     /// part of one; in stream order), for each that has at least one copy. Copies only point at pieces that stay literal in
-    /// their file, earlier in the stream.
-    pub fn round(&mut self, round: &[(usize, &Path, u64, u64)], data: &[&[u8]], chunks: Vec<Vec<(u64, u32)>>, threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
+    /// their file, earlier in the stream. `maps`: per file, its unpacking if it is an
+    /// unpacked bundle (its `data` and lengths are then the expanded bytes; it never copies
+    /// from itself).
+    pub fn round(&mut self, round: &[(usize, &Path, u64, u64)], data: &[&[u8]], maps: &[Option<std::sync::Arc<crate::unity::Map>>], chunks: Vec<Vec<(u64, u32)>>, threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
         let o0 = self.files.len();
+        for (f, m) in round.iter().zip(maps) {
+            if let Some(m) = m {
+                self.maps.insert(f.0, m.clone());
+            }
+        }
         for f in round {
             self.starts.push(self.total);
             self.total += f.3;
             self.files.push((f.0, f.1.to_path_buf(), f.2, f.3));
         }
-        let (files, starts, shards, t0) = (&self.files, &self.starts, &self.shards, self.t0);
+        let (files, starts, shards, t0, packed, blocks) = (&self.files, &self.starts, &self.shards, self.t0, &self.maps, &self.blocks);
         let shard_of = |key: u64| ((key >> 34) as usize) & (SHARDS - 1);
         let tm = crate::sys::dev_flag("NZ_DDT");
         let lapt = |w: &str| {
@@ -498,7 +527,7 @@ impl Dedup {
             for g in segs {
                 match g {
                     Seg::Copy { src, off, len } => {
-                        if src == files[fi].0 && len < SELF_MIN {
+                        if src == files[fi].0 && (len < SELF_MIN || packed.contains_key(&src)) {
                             push_lit(&mut kept, len);
                         } else {
                             push_copy(&mut kept, src, off, len);
@@ -526,17 +555,21 @@ impl Dedup {
         if tm {
             eprintln!("  dedup: {} copies, {} MB to confirm", items.len(), items.iter().map(|i| i.4).sum::<u64>() >> 20);
         }
-        let mut groups: Vec<&[(usize, u64, usize, u64, u64)]> = Vec::new();
+        // compared in source order: a group reads each source (an unpacked bundle's block)
+        // once, not once per copy
+        let mut order: Vec<u32> = (0..items.len() as u32).collect();
+        order.sort_unstable_by_key(|&k| (items[k as usize].2, items[k as usize].3));
+        let mut groups: Vec<&[u32]> = Vec::new();
         let (mut g0, mut bytes) = (0usize, 0u64);
-        for (k, it) in items.iter().enumerate() {
-            bytes += it.4;
+        for (k, &it) in order.iter().enumerate() {
+            bytes += items[it as usize].4;
             if bytes >= 4 << 20 || k - g0 >= 1024 {
-                groups.push(&items[g0..=k]);
+                groups.push(&order[g0..=k]);
                 (g0, bytes) = (k + 1, 0);
             }
         }
-        if g0 < items.len() {
-            groups.push(&items[g0..]);
+        if g0 < order.len() {
+            groups.push(&order[g0..]);
         }
         // bytes [off, off + len) of entry `e` if this round holds them in memory
         let in_round = |e: usize, off: u64, len: u64| -> Option<&[u8]> {
@@ -545,8 +578,10 @@ impl Dedup {
         let ok: Vec<Result<Vec<bool>, (usize, io::Error)>> = crate::par::map(&groups, threads, |g| {
             let mut open: HashMap<usize, File> = HashMap::new();
             let mut scratch = vec![0u8; 1 << 20];
+            let mut cache = crate::unity::SharedView { shared: blocks.clone(), packed: Vec::new() };
             let mut r = Vec::with_capacity(g.len());
-            for &(fi, at, src, off, len) in g.iter() {
+            for &it in g.iter() {
+                let (fi, at, src, off, len) = items[it as usize];
                 let j = fi - o0;
                 let own = &data[j][at as usize..(at + len) as usize];
                 let same = match in_round(src, off, len) {
@@ -560,17 +595,24 @@ impl Dedup {
                             }
                             open.insert(src, File::open(path_of(src)).map_err(|x| (fi, x))?);
                         }
-                        same_at(own, &open[&src], off, &mut scratch).map_err(|x| (fi, x))?
+                        match packed.get(&src) {
+                            Some(m) => same_unp(own, m, &open[&src], off, &mut scratch, &mut cache).map_err(|x| (fi, x))?,
+                            None => same_at(own, &open[&src], off, &mut scratch).map_err(|x| (fi, x))?,
+                        }
                     }
                 };
                 r.push(same);
             }
             Ok(r)
         });
-        let mut verdict = Vec::with_capacity(items.len());
-        for r in ok {
+        let mut verdict = vec![false; items.len()];
+        for (r, g) in ok.into_iter().zip(&groups) {
             match r {
-                Ok(v) => verdict.extend(v),
+                Ok(v) => {
+                    for (&it, same) in g.iter().zip(v) {
+                        verdict[it as usize] = same;
+                    }
+                }
                 Err((fi, e)) => return Err(io::Error::new(e.kind(), format!("{}: {e}", files[fi].1.display()))),
             }
         }
@@ -597,6 +639,20 @@ impl Dedup {
         }
         Ok(res)
     }
+}
+
+/// Compares `a` with the same number of expanded bytes at `off` of bundle `b`.
+fn same_unp(a: &[u8], m: &crate::unity::Map, b: &File, off: u64, buf: &mut [u8], cache: &mut impl crate::unity::Blocks) -> io::Result<bool> {
+    let mut done = 0usize;
+    while done < a.len() {
+        let k = (a.len() - done).min(buf.len());
+        m.read(b, off + done as u64, &mut buf[..k], cache)?;
+        if a[done..done + k] != buf[..k] {
+            return Ok(false);
+        }
+        done += k;
+    }
+    Ok(true)
 }
 
 /// Compares `a` with the same number of bytes at `off` of `b`.
@@ -642,4 +698,3 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 }
-

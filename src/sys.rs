@@ -271,8 +271,36 @@ pub fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<(
     }
 }
 
-/// Asks the kernel to start reading bytes [off, off + len) of `f` into the page cache in
-/// the background (Linux; elsewhere nothing).
+/// Page cache copies running at once (see `read_at_cached`).
+#[cfg(target_os = "linux")]
+struct Copying;
+
+#[cfg(target_os = "linux")]
+static COPYING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+#[cfg(target_os = "linux")]
+static COPY_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(target_os = "linux")]
+impl Copying {
+    const MAX: usize = 2;
+    fn take() -> Copying {
+        let mut n = COPYING.lock().unwrap();
+        while *n >= Self::MAX {
+            n = COPY_DONE.wait(n).unwrap();
+        }
+        *n += 1;
+        Copying
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Copying {
+    fn drop(&mut self) {
+        *COPYING.lock().unwrap() -= 1;
+        COPY_DONE.notify_one();
+    }
+}
+
 /// Reads `buf.len()` bytes at `off` like `read_at`; true if they were all in memory already
 /// (Linux: a read that may not wait for the disk first). The planner uses this to tell
 /// whether the read-ahead keeps far enough ahead.
@@ -290,8 +318,13 @@ pub fn read_at_cached(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::R
         }
         const RWF_NOWAIT: i32 = 8;
         let v = IoVec { base: buf.as_mut_ptr(), len: buf.len() };
+        // a read that may not wait for the disk is a memory copy: two at once already fill
+        // the memory bus, and more only spin cores waiting on it (four times the CPU time
+        // for the same bytes with seven), cores the compressor wants
+        let _slot = Copying::take();
         // safety: one iovec over `buf`, which outlives the call
         let n = unsafe { preadv2(f.as_raw_fd(), &v, 1, off as i64, RWF_NOWAIT) };
+        drop(_slot);
         // EAGAIN (or a short read): not all in memory; any other error (no such reads on
         // this file system, for one) says nothing, so the read just happens
         const EAGAIN: i32 = 11;
@@ -308,6 +341,29 @@ pub fn read_at_cached(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::R
         read_at(f, buf, off)?;
         Ok(true)
     }
+}
+
+/// Asks for huge pages under a fresh, not yet touched buffer: its first touch then maps
+/// 2 MB at a time instead of 4 KB (half a million page faults fewer per 2 GB read).
+pub fn huge_pages(buf: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        const MADV_HUGEPAGE: i32 = 14;
+        const HUGE: usize = 2 << 20;
+        let a = buf.as_mut_ptr() as usize;
+        let s = (a + HUGE - 1) & !(HUGE - 1);
+        let e = (a + buf.len()) & !(HUGE - 1);
+        if e > s {
+            // safety: the range lies inside `buf`; the advice only changes how its pages
+            // are mapped, never their contents; the result is only a hint
+            unsafe { madvise(s as *mut u8, e - s, MADV_HUGEPAGE) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = buf;
 }
 
 pub fn will_need(f: &std::fs::File, off: u64, len: u64) {
