@@ -461,3 +461,50 @@ pub fn write_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<()> 
         Ok(())
     }
 }
+
+/// Width of the terminal stderr is on, in columns (None when stderr is not a terminal).
+pub fn term_width() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Winsize {
+            rows: u16,
+            cols: u16,
+            xpix: u16,
+            ypix: u16,
+        }
+        unsafe extern "C" {
+            fn ioctl(fd: i32, req: u64, ...) -> i32;
+        }
+        #[cfg(target_os = "linux")]
+        const TIOCGWINSZ: u64 = 0x5413;
+        #[cfg(not(target_os = "linux"))]
+        const TIOCGWINSZ: u64 = 0x4008_7468;
+        let mut w = Winsize { rows: 0, cols: 0, xpix: 0, ypix: 0 };
+        let ok = unsafe { ioctl(2, TIOCGWINSZ, &mut w as *mut Winsize) } == 0;
+        (ok && w.cols > 0).then_some(w.cols as usize)
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Info {
+            size: [i16; 2],
+            cursor: [i16; 2],
+            attr: u16,
+            window: [i16; 4], // left, top, right, bottom
+            max: [i16; 2],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(n: u32) -> *mut u8;
+            fn GetConsoleScreenBufferInfo(h: *mut u8, info: *mut Info) -> i32;
+        }
+        let mut i = Info { size: [0; 2], cursor: [0; 2], attr: 0, window: [0; 4], max: [0; 2] };
+        // STD_ERROR_HANDLE = -12
+        let ok = unsafe { GetConsoleScreenBufferInfo(GetStdHandle(-12i32 as u32), &mut i) } != 0;
+        let w = i.window[2] as i32 - i.window[0] as i32 + 1;
+        (ok && w > 0).then_some(w as usize)
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
+}

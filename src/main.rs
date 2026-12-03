@@ -26,26 +26,31 @@ const USAGE: &str = "\
 nzip 1.0 - fast lossless compressor
 
 USAGE:
-  nzip -c [options] <file|folder> [-o out.nz]   compress (default output: <input>.nz)
-  nzip -d [options] <archive.nz>  [-o out]       decompress
-  nzip -t [options] <archive.nz>                 test archive integrity
-  nzip --info                                    show detected hardware
+  nzip a [flags] <file|folder> [out.nz]   archive (default output: <input>.nz)
+  nzip x [flags] <archive.nz> [out]       extract (default output: the archive's name
+                                          without .nz)
+  nzip t [flags] <archive.nz>             test archive integrity
+  nzip info                               show detected hardware
 
-OPTIONS:
-  --cpu PCT     share of logical CPUs to use, 1-100 (default 99, so the desktop
-                keeps a core)
-  -T N          exact number of threads (overrides --cpu)
-  -p            show a progress bar
-  --priority P  low (default), idle or normal: how much nzip yields the CPU and
-                disk to other programs; low keeps the desktop responsive and costs
-                nothing on an idle machine
-  --ram PCT     share of free RAM to use, 1-100 (default 99); fewer blocks run at once
-                when it is low
-  --disk PCT    share of the output disk's time to use, 1-100 (default 99); nzip
-                pauses its writes while the disk is busier, so other programs'
-                disk access gets through, for at most (100 - PCT)% of the time
-  -f            overwrite existing output
-  -v            verbose
+Flags go anywhere after the command, and single-letter flags combine: -pf is -p -f.
+The output path can also be given with -o PATH. Paths after -- are never read as flags.
+
+FLAGS:
+  -p, --progress  show a progress bar with the compression ratio so far
+  -f, --force     overwrite existing output
+  -v, --verbose   per-block sizes, peak RAM
+  -o PATH         output path
+  -T N            exact number of threads (overrides --cpu)
+  --cpu PCT       share of logical CPUs to use, 1-100 (default 99, so the desktop
+                  keeps a core)
+  --priority P    low (default), idle or normal: how much nzip yields the CPU and
+                  disk to other programs; low keeps the desktop responsive and costs
+                  nothing on an idle machine
+  --ram PCT       share of free RAM to use, 1-100 (default 99); fewer blocks run at
+                  once when it is low
+  --disk PCT      share of the output disk's time to use, 1-100 (default 99); nzip
+                  pauses its writes while the disk is busier, so other programs' disk
+                  access gets through, for at most (100 - PCT)% of the time
 ";
 
 struct Args {
@@ -59,66 +64,103 @@ struct Args {
     priority: sys::Priority,
 }
 
+fn pct<T: std::str::FromStr + PartialOrd + From<u8>>(v: Option<String>, name: &str) -> Result<T, String> {
+    v.and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| *p >= T::from(1) && *p <= T::from(100)).ok_or_else(|| format!("{name} needs a percentage 1-100"))
+}
+
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
-    let mut a = Args {
-        cmd: String::new(),
-        input: None,
-        output: None,
-        threads: 0,
-        progress: false,
-        force: false,
-        verbose: false,
-        priority: sys::Priority::Low,
+    let cmd = match it.next().as_deref() {
+        Some(c @ ("a" | "x" | "t" | "info")) => c.to_string(),
+        #[cfg(feature = "tune")]
+        Some("bench") => "bench".to_string(),
+        None | Some("-h" | "--help" | "help") => return Err(USAGE.to_string()),
+        Some(c) => return Err(format!("unknown command {c}: use a, x, t or info")),
     };
+    let mut a = Args { cmd, input: None, output: None, threads: 0, progress: false, force: false, verbose: false, priority: sys::Priority::Low };
     let mut cpu_pct = 99usize;
-    let set_cmd = |a: &mut Args, c: &str| -> Result<(), String> {
-        if !a.cmd.is_empty() && a.cmd != c {
-            return Err(format!("choose one of -c, -d, -t, --info\n\n{USAGE}"));
-        }
-        a.cmd = c.to_string();
-        Ok(())
-    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut flags = true;
     while let Some(x) = it.next() {
-        match x.as_str() {
-            "-c" | "--compress" => set_cmd(&mut a, "c")?,
-            "-d" | "--decompress" => set_cmd(&mut a, "d")?,
-            "-t" | "--test" => set_cmd(&mut a, "t")?,
-            #[cfg(feature = "tune")]
-            "--bench" => set_cmd(&mut a, "bench")?,
-            "--info" => set_cmd(&mut a, "info")?,
-            "-h" | "--help" => return Err(USAGE.to_string()),
-            "-o" => a.output = Some(it.next().ok_or("-o needs a path")?.into()),
-            "--cpu" => {
-                let p: usize = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--cpu needs a percentage 1-100")?;
-                cpu_pct = p;
+        if !flags || x == "-" || !x.starts_with('-') {
+            paths.push(x.into());
+        } else if x == "--" {
+            flags = false;
+        } else if let Some(long) = x.strip_prefix("--") {
+            // --name VALUE or --name=VALUE
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let mut val = || inline.clone().or_else(|| it.next());
+            match name {
+                "progress" => a.progress = true,
+                "force" => a.force = true,
+                "verbose" => a.verbose = true,
+                "help" => return Err(USAGE.to_string()),
+                "output" => a.output = Some(val().ok_or("--output needs a path")?.into()),
+                "threads" => a.threads = val().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("--threads needs a number")?,
+                "cpu" => cpu_pct = pct(val(), "--cpu")?,
+                "ram" => sys::set_ram_share(pct(val(), "--ram")?),
+                "disk" => disk::set_share(pct(val(), "--disk")?),
+                "priority" => {
+                    a.priority = match val().as_deref() {
+                        Some("low") => sys::Priority::Low,
+                        Some("idle") => sys::Priority::Idle,
+                        Some("normal") => sys::Priority::Normal,
+                        _ => return Err("--priority needs low, idle or normal".into()),
+                    }
+                }
+                _ => return Err(format!("unknown option {x}")),
             }
-            "--priority" => {
-                a.priority = match it.next().as_deref() {
-                    Some("low") => sys::Priority::Low,
-                    Some("idle") => sys::Priority::Idle,
-                    Some("normal") => sys::Priority::Normal,
-                    _ => return Err("--priority needs low, idle or normal".into()),
+        } else {
+            // single-letter flags, combined: -pfv; -o and -T take the rest of the group
+            // or, when nothing follows them, the next argument
+            let group = &x[1..];
+            for (i, c) in group.char_indices() {
+                match c {
+                    'p' => a.progress = true,
+                    'f' => a.force = true,
+                    'v' => a.verbose = true,
+                    'h' => return Err(USAGE.to_string()),
+                    'o' | 'T' => {
+                        let rest = &group[i + 1..];
+                        let v = if rest.is_empty() { it.next() } else { Some(rest.to_string()) };
+                        if c == 'o' {
+                            a.output = Some(v.ok_or("-o needs a path")?.into());
+                        } else {
+                            a.threads = v.and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?;
+                        }
+                        break;
+                    }
+                    _ => return Err(format!("unknown flag -{c} in {x}")),
                 }
             }
-            "--ram" => {
-                let p: u64 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--ram needs a percentage 1-100")?;
-                sys::set_ram_share(p);
-            }
-            "--disk" => {
-                let p: u32 = it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| (1..=100).contains(p)).ok_or("--disk needs a percentage 1-100")?;
-                disk::set_share(p);
-            }
-            "-p" | "--progress" => a.progress = true,
-            "-T" => a.threads = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?,
-            "-f" => a.force = true,
-            "-v" => a.verbose = true,
-            s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
-            _ => a.input = Some(x.into()),
         }
     }
-    if a.cmd.is_empty() {
-        return Err(USAGE.to_string());
+    let max_paths = match a.cmd.as_str() {
+        "info" => 0,
+        "t" => 1,
+        #[cfg(feature = "tune")]
+        "bench" => 1,
+        _ if a.output.is_some() => 1,
+        _ => 2,
+    };
+    if paths.len() > max_paths {
+        let extra = paths[max_paths..].iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" ");
+        return Err(format!("unexpected argument {extra}"));
+    }
+    let mut paths = paths.into_iter();
+    a.input = paths.next();
+    if let Some(o) = paths.next() {
+        a.output = Some(o);
+    }
+    if a.input.is_none() && a.cmd != "info" {
+        return Err(match a.cmd.as_str() {
+            "a" => "no file or folder to archive given",
+            _ => "no archive given",
+        }
+        .into());
     }
     if a.threads == 0 {
         a.threads = (sys::cpus() * cpu_pct / 100).max(1);
@@ -139,10 +181,9 @@ fn check_len(n: u64, total: u64) -> io::Result<()> {
 
 fn run(a: Args) -> io::Result<()> {
     let opts = Options { threads: a.threads, verbose: a.verbose };
-    let need_input = || a.input.clone().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing input"));
-    match a.cmd.as_str() {
-        "c" | "compress" => {
-            let input = need_input()?;
+        match a.cmd.as_str() {
+        "a" => {
+            let input = a.input.clone().unwrap_or_default();
             let out_path = match a.output.clone() {
                 Some(p) => p,
                 None => outfile::archive_name(&input)?,
@@ -159,7 +200,7 @@ fn run(a: Args) -> io::Result<()> {
                 // the plan grows round by round beside the compressor: packing starts as
                 // soon as the first files are read
                 let total: u64 = entries.iter().map(|e| e.size).sum();
-                let bar = progress::start("compressing", total, a.progress);
+                let bar = progress::start("archiving", total, a.progress);
                 let plan = archive::Plan::default();
                 let (st, (dups, rep, more)) = std::thread::scope(|sc| {
                     let planner = std::thread::Builder::new().name("nz-plan".into()).spawn_scoped(sc, || archive::plan_folder(entries, opts.threads, &plan));
@@ -183,7 +224,7 @@ fn run(a: Args) -> io::Result<()> {
             } else {
                 let f = File::open(&input)?;
                 let total = f.metadata()?.len();
-                let bar = progress::start("compressing", total, a.progress);
+                let bar = progress::start("archiving", total, a.progress);
                 let st = container::compress(&container::FileSource(f, total), 0, &mut out, &opts)?;
                 drop(bar);
                 st
@@ -208,15 +249,15 @@ fn run(a: Args) -> io::Result<()> {
                 opts.threads
             );
         }
-        "d" | "decompress" | "t" | "test" => {
-            let input = need_input()?;
-            let test = a.cmd.starts_with('t');
+        "x" | "t" => {
+            let input = a.input.clone().unwrap_or_default();
+            let test = a.cmd == "t";
             let t0 = Instant::now();
             let f = File::open(&input)?;
             let len = f.metadata()?.len();
             let r = container::AtFile(f, len);
             let (h, at) = container::open(&r)?;
-            let bar = progress::start(if test { "testing" } else { "decompressing" }, h.total, a.progress);
+            let bar = progress::start(if test { "testing" } else { "extracting" }, h.total, a.progress);
             // extra: bytes of duplicate files, copied rather than decoded
             let (n, extra) = if test {
                 (container::decompress(&r, at, &h, io::sink(), a.threads)?, 0)
@@ -253,7 +294,7 @@ fn run(a: Args) -> io::Result<()> {
         }
         #[cfg(feature = "tune")]
         "bench" => {
-            let input = need_input()?;
+            let input = a.input.clone().unwrap_or_default();
             let data = std::fs::read(&input)?;
             let t0 = Instant::now();
             let mut comp = Vec::new();
@@ -302,8 +343,12 @@ fn main() {
     sys::raise_open_files();
     let a = match parse() {
         Ok(a) => a,
+        Err(e) if e == USAGE => {
+            print!("{USAGE}");
+            std::process::exit(if std::env::args().len() > 1 { 0 } else { 1 });
+        }
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("nzip: {e} (nzip -h for help)");
             std::process::exit(1);
         }
     };

@@ -12,9 +12,9 @@ for t in $types; do
   [ -d "$d" ] || continue
   in=$(du -sb "$d" | cut -f1)
   t0=$(date +%s.%N)
-  $N -c -f "$d" -o "$S/$t.nz" 2>/dev/null || { echo "$t: compress failed"; continue; }
+  $N a -f "$d" "$S/$t.nz" 2>/dev/null || { echo "$t: compress failed"; continue; }
   t1=$(date +%s.%N)
-  $N -t "$S/$t.nz" >/dev/null 2>&1 || echo "$t: TEST FAILED"
+  $N t "$S/$t.nz" >/dev/null 2>&1 || echo "$t: TEST FAILED"
   t2=$(date +%s.%N)
   out=$(stat -c %s "$S/$t.nz")
   awk -v t=$t -v i=$in -v o=$out -v a=$t0 -v b=$t1 -v c=$t2 'BEGIN {printf "%-8s %14d %14d %6.2f%% %8.2f %8.2f %9.1f\n", t, i, o, 100*o/i, b-a, c-b, i/1e6/(b-a)}'

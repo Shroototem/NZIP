@@ -344,7 +344,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                 thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
                 if let Some(b) = input.slice(at, want) {
                     let p = pack_block(&b, threads);
-                    crate::progress::block(want as u64);
+                    crate::progress::block(want as u64, p.data.len() as u64);
                     return Ok((at, p));
                 }
                 BUF.with(|buf| {
@@ -352,7 +352,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                     b.resize(want, 0);
                     input.read_at(at, &mut b)?;
                     let p = pack_block(&b, threads);
-                    crate::progress::block(want as u64);
+                    crate::progress::block(want as u64, p.data.len() as u64);
                     // big blocks (-b): give the memory back between blocks
                     if b.capacity() > 64 << 20 {
                         *b = Vec::new();
@@ -534,7 +534,7 @@ pub fn decompress<W: Sink>(input: &dyn At, mut at: u64, h: &Header, mut out: W, 
                     return unpack_side(&b).map(|d| (true, d));
                 }
                 let r = unpack_block(&b, threads);
-                crate::progress::block(b.raw_len as u64);
+                crate::progress::block(b.raw_len as u64, comp_len as u64);
                 r.map(|d| (false, d))
             })
         },

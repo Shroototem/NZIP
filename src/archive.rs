@@ -1194,7 +1194,7 @@ fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Rece
             manifest(entries, &dup, &segs, &maps, ld.a, ld.b)
         };
         let lit_bytes: u64 = lits.iter().map(|x| x.2).sum();
-        crate::progress::block(skipped);
+        crate::progress::block(skipped, 0);
         let mut st = plan.st.lock().unwrap();
         let slot = if lit_bytes > 0 && ld.mem.keep(!ld.packed.is_empty()) {
             st.mems.push(Some(Arc::new(std::mem::replace(&mut ld.mem, RoundMem::new(0)))));

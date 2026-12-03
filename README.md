@@ -5,21 +5,29 @@ stays inside a memory budget, so it also runs on low-RAM machines and on inputs 
 size (files or folders, 100 GB+).
 
 ```
-nzip -c [options] <file|folder> [-o out.nz]   compress
-nzip -d [options] <archive.nz> [-o out]       decompress (file or folder)
-nzip -t <archive.nz>                          test integrity
-nzip --info                                   show detected hardware
+nzip a [flags] <file|folder> [out.nz]   archive (default output: <input>.nz)
+nzip x [flags] <archive.nz> [out]       extract a file or folder
+nzip t [flags] <archive.nz>             test integrity
+nzip info                               show detected hardware
 ```
 
-| Option | Meaning |
+For example `nzip a -pf "folder/file.txt" ~/path/file.nz`. Flags go anywhere after the
+command and single-letter flags combine (`-pf` is `-p -f`); the output path can be given
+as the second path or with `-o PATH`, and paths after `--` are never read as flags.
+
+| Flag | Meaning |
 |---|---|
-| `--cpu PCT` | share of logical CPUs to use (default 99) |
+| `-p`, `--progress` | progress bar with speed, ETA and the compression ratio so far |
+| `-f`, `--force` | overwrite existing output |
+| `-v`, `--verbose` | per-block sizes, peak RAM |
+| `-o PATH` | output path |
 | `-T N` | exact thread count (overrides `--cpu`) |
+| `--cpu PCT` | share of logical CPUs to use (default 99) |
 | `--priority P` | `low` (default), `idle` or `normal`: how much nzip yields to other programs |
 | `--ram PCT` | share of free RAM to use (default 99) |
 | `--disk PCT` | share of the output disk's busy time to use (default 99): writes pause while the disk is busier (for at most 100 − PCT % of the time), and on Linux written data goes to the disk in a steady stream instead of piling up in RAM, so the desktop does not stutter |
-| `-p` | progress bar |
-| `-f`, `-v` | overwrite output, verbose (per-block info, peak RAM) |
+
+Long options also take `--name=VALUE`.
 
 ## How it works
 
@@ -66,8 +74,8 @@ in [bench/7z-ultra.md](bench/7z-ultra.md)), on ~1 GB samples of a Rust build tre
 | exe (executables) | 156,142,573 · 46.3 s · 1.56 s | 200,234,294 · 0.82 s · 0.16 s | +28.2% |
 | jar (Java archives) | 639,777,998 · 31.7 s · 3.76 s | 480,124,578 · 0.67 s · 0.14 s | **−25.0%** |
 
-Columns: size in bytes · compress time · decompress time (`-t`, decode only). Extracting
-to disk (`-d`) takes 0.22-0.30 s for these sets, close to the ~0.17 s the kernel needs just
+Columns: size in bytes · compress time · decompress time (`nzip t`, decode only). Extracting
+to disk (`nzip x`) takes 0.22-0.30 s for these sets, close to the ~0.17 s the kernel needs just
 to take 1 GB of new file data. Details in [bench/nzip-vs-7z.md](bench/nzip-vs-7z.md).
 
 ## Building
