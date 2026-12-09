@@ -111,15 +111,17 @@ impl Enc {
 
     #[inline(always)]
     fn bit(&mut self, p: &mut u16, b: u32) {
-        let bound = (self.range >> 11) * *p as u32;
-        if b == 0 {
-            self.range = bound;
-            *p += ((ONE - *p as u32) >> 5) as u16;
-        } else {
-            self.low += bound as u64;
-            self.range -= bound;
-            *p -= *p >> 5;
-        }
+        // without branches (the bit is data, so a branch on it is often mispredicted):
+        // b = 0 keeps the bottom `bound` of the range and moves p up by (ONE - p) >> 5,
+        // b = 1 the rest and moves p down by p >> 5 (the same steps as p - ((p - t) >> 5)
+        // with an arithmetic shift, t = ONE - 31 or 0)
+        let pv = *p as u32;
+        let bound = (self.range >> 11) * pv;
+        let mask = 0u32.wrapping_sub(b);
+        self.low += (bound & mask) as u64;
+        self.range = (bound & !mask) | (self.range.wrapping_sub(bound) & mask);
+        let t = (ONE - 31) & !mask;
+        *p = (pv as i32 - ((pv as i32 - t as i32) >> 5)) as u16;
         if self.range < 1 << 24 {
             self.range <<= 8;
             self.shift();

@@ -501,12 +501,18 @@ impl Plan {
 
 impl crate::container::Source for Plan {
     fn read_at(&self, mut off: u64, buf: &mut [u8]) -> io::Result<()> {
+        // where a stretch of the range is: in round memory `mems[i]` at `pos`, or in a file
         enum Get {
-            Mem(Arc<RoundMem>, usize, u32),
-            File(u32, PathBuf, u64),
+            Mem(usize, usize),
+            File(u32, u64),
         }
-        // the pieces under the range (planned pieces never change), then the copies unlocked
+        // the pieces under the range (planned pieces never change), then the copies unlocked;
+        // pieces back to back in one round's memory are copied at once, and each round's
+        // memory and each file's path are fetched once (blocks of a folder with many
+        // repeats are thousands of pieces, and every worker walks them under this lock)
         let mut todo: Vec<(usize, Get)> = Vec::new();
+        let mut mems: Vec<(u32, Arc<RoundMem>, u64)> = Vec::new();
+        let mut paths: Vec<(u32, PathBuf)> = Vec::new();
         {
             let st = self.st.lock().unwrap();
             if off + buf.len() as u64 > st.decided {
@@ -519,10 +525,29 @@ impl crate::container::Source for Plan {
                 let inside = off - at;
                 let n = ((p.len - inside) as usize).min(buf.len() - done);
                 let mem = if p.mem == NO_MEM { None } else { st.mems[p.mem as usize].as_ref() };
-                todo.push((n, match mem {
-                    Some(m) => Get::Mem(m.clone(), p.pos + inside as usize, p.mem),
-                    None => Get::File(p.file, st.paths[p.file as usize].clone(), p.off + inside),
-                }));
+                match mem {
+                    Some(m) => {
+                        let i = match mems.iter().position(|x| x.0 == p.mem) {
+                            Some(i) => i,
+                            None => {
+                                mems.push((p.mem, m.clone(), 0));
+                                mems.len() - 1
+                            }
+                        };
+                        mems[i].2 += n as u64;
+                        let pos = p.pos + inside as usize;
+                        match todo.last_mut() {
+                            Some((l, Get::Mem(j, q))) if *j == i && *q + *l == pos => *l += n,
+                            _ => todo.push((n, Get::Mem(i, pos))),
+                        }
+                    }
+                    None => {
+                        if paths.last().is_none_or(|x| x.0 != p.file) {
+                            paths.push((p.file, st.paths[p.file as usize].clone()));
+                        }
+                        todo.push((n, Get::File(p.file, p.off + inside)));
+                    }
+                }
                 done += n;
                 off += n as u64;
                 k += 1;
@@ -530,14 +555,17 @@ impl crate::container::Source for Plan {
         }
         let mut done = 0usize;
         let mut open: Option<(u32, File)> = None;
-        let mut used: Vec<(u32, u64)> = Vec::new();
+        let mut pi = 0usize;
         for (n, g) in todo {
             match g {
-                Get::Mem(m, pos, slot) => {
-                    buf[done..done + n].copy_from_slice(&m.buf[pos..pos + n]);
-                    used.push((slot, n as u64));
+                Get::Mem(i, pos) => {
+                    buf[done..done + n].copy_from_slice(&mems[i].1.buf[pos..pos + n]);
                 }
-                Get::File(f, p, fo) => {
+                Get::File(f, fo) => {
+                    while paths[pi].0 != f {
+                        pi += 1;
+                    }
+                    let p = &paths[pi].1;
                     let named = |e: io::Error| {
                         let what = if e.kind() == io::ErrorKind::UnexpectedEof { "the file shrank while being read".to_string() } else { e.to_string() };
                         io::Error::new(e.kind(), format!("{}: {what}", p.display()))
@@ -550,8 +578,10 @@ impl crate::container::Source for Plan {
             }
             done += n;
         }
-        if !used.is_empty() {
+        if !mems.is_empty() {
             // each stream byte is read once: a round whose bytes are all read lets go of them
+            let used: Vec<(u32, u64)> = mems.iter().map(|x| (x.0, x.2)).collect();
+            drop(mems);
             let mut st = self.st.lock().unwrap();
             for (slot, n) in used {
                 let l = &mut st.left[slot as usize];

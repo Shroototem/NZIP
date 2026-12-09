@@ -337,7 +337,45 @@ fn run(a: Args) -> io::Result<()> {
     Ok(())
 }
 
+/// Archiving with its buffers in huge pages: glibc's malloc only puts its memory in 2 MB
+/// pages when asked as the program starts (the glibc.malloc.hugetlb tunable, read from the
+/// environment), so `nzip a` starts itself once more with it set. Far fewer page faults, and
+/// the memory goes back in 2 MB pieces at exit (that alone took 15-20 ms). Not for
+/// extracting or testing (their reused buffers ran 4% slower in huge pages), and left alone
+/// if the tunable is set already.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn huge_malloc() {
+    use std::ffi::{CString, c_char};
+    use std::os::unix::ffi::OsStringExt;
+    const T: &str = "glibc.malloc.hugetlb";
+    if std::env::args_os().nth(1).is_none_or(|c| c != "a") {
+        return;
+    }
+    let mut v = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
+    if v.to_string_lossy().contains(T) {
+        return;
+    }
+    if !v.is_empty() {
+        v.push(":");
+    }
+    v.push(format!("{T}=1"));
+    let Ok(args) = std::env::args_os().map(|a| CString::new(a.into_vec())).collect::<Result<Vec<_>, _>>() else { return };
+    let mut argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    unsafe extern "C" {
+        fn execv(path: *const c_char, argv: *const *const c_char) -> i32;
+    }
+    // safety: no other thread runs yet; argv is a null-terminated list of C strings that
+    // outlive the call, which only returns if it failed (then nzip runs on as it is)
+    unsafe {
+        std::env::set_var("GLIBC_TUNABLES", v);
+        execv(c"/proc/self/exe".as_ptr(), argv.as_ptr());
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    huge_malloc();
     outfile::install_handler();
     sys::no_throttle();
     sys::raise_open_files();
