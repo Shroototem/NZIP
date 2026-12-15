@@ -274,6 +274,18 @@ fn wait_token() {
     take_or(|| false);
 }
 
+/// Runs `f`, which waits on other threads: a CPU token the caller holds (`holding`) is
+/// free meanwhile, and taken back after.
+pub fn waiting<R>(holding: bool, f: impl FnOnce() -> R) -> R {
+    if !holding {
+        return f();
+    }
+    give();
+    let r = f();
+    wait_token();
+    r
+}
+
 /// Runs `f` holding a CPU token, taking one first if this thread has none.
 pub fn with_token<R>(f: impl FnOnce() -> R) -> R {
     if held() {

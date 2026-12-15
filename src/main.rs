@@ -12,6 +12,7 @@ mod pool;
 #[cfg(feature = "tune")]
 mod prof;
 mod progress;
+mod refs;
 mod seqc;
 mod sys;
 mod unity;

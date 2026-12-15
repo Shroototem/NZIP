@@ -487,6 +487,24 @@ impl Drop for RoundMem {
 pub struct Plan {
     st: std::sync::Mutex<PlanState>,
     cv: std::sync::Condvar,
+    /// dev statistics (NZ_STATS=file): per file, stream bytes and packed bytes credited
+    #[cfg(feature = "tune")]
+    stats: std::sync::Mutex<Vec<(u64, f64)>>,
+}
+
+#[cfg(feature = "tune")]
+impl Drop for Plan {
+    fn drop(&mut self) {
+        let Some(path) = crate::sys::dev_var("NZ_STATS") else { return };
+        let st = self.st.lock().unwrap();
+        let s = self.stats.lock().unwrap();
+        let mut out = String::new();
+        for (i, p) in st.paths.iter().enumerate() {
+            let (l, k) = s.get(i).copied().unwrap_or((0, 0.0));
+            out.push_str(&format!("{l}\t{}\t{}\n", k as u64, p.display()));
+        }
+        let _ = std::fs::write(path, out);
+    }
 }
 
 impl Plan {
@@ -600,6 +618,24 @@ impl crate::container::Source for Plan {
             return Err(io::Error::new(*k, m.clone()));
         }
         Ok(st.done.then_some(st.decided))
+    }
+    #[cfg(feature = "tune")]
+    fn block_done(&self, at: u64, len: usize, packed: usize) {
+        let st = self.st.lock().unwrap();
+        let mut s = self.stats.lock().unwrap();
+        if s.len() < st.paths.len() {
+            s.resize(st.paths.len(), (0, 0.0));
+        }
+        let mut k = st.pieces.partition_point(|p| p.0 <= at).saturating_sub(1);
+        let end = at + len as u64;
+        while k < st.pieces.len() && st.pieces[k].0 < end {
+            let (o, p) = (st.pieces[k].0, &st.pieces[k].1);
+            let n = (o + p.len).min(end) - o.max(at);
+            let e = &mut s[p.file as usize];
+            e.0 += n;
+            e.1 += packed as f64 * n as f64 / len as f64;
+            k += 1;
+        }
     }
     fn reading_for(&self, us: u64) -> bool {
         let st = self.st.lock().unwrap();

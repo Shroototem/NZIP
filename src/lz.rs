@@ -514,6 +514,10 @@ struct Finder<const W: usize> {
     tl: Vec<u32>,
     lbits: u32,
     pmask: u32,
+    /// the history's positions (every few) by 8-byte hash, read only: the block's own
+    /// positions never push them out (empty: no history)
+    th: Vec<u32>,
+    hbits: u32,
 }
 
 impl<const W: usize> Finder<W> {
@@ -527,6 +531,11 @@ impl<const W: usize> Finder<W> {
     fn lslot(&self, s: &[u8], i: usize) -> (usize, u32) {
         let h = rd64(s, i).wrapping_mul(0x9FB2_1C65_1E98_DF25);
         ((h >> (64 - self.lbits)) as usize, (h >> (32 - self.lbits)) as u32 & !self.pmask)
+    }
+    #[inline(always)]
+    fn hslot(&self, s: &[u8], i: usize) -> (usize, u32) {
+        let h = rd64(s, i).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        ((h >> (64 - self.hbits)) as usize, (h >> (32 - self.hbits)) as u32 & !self.pmask)
     }
     /// Starts loading the table slots of position `i`.
     #[inline(always)]
@@ -589,6 +598,19 @@ impl<const W: usize> Finder<W> {
             }
         }
         self.push(h, i as u32 | tag);
+        // the history, unless a long match is found already
+        if !self.th.is_empty() && best.is_none_or(|b| b.1 < 32) {
+            let (hh, htag) = self.hslot(s, i);
+            // safety: hslot is below 2^hbits = th.len()
+            let e = unsafe { *self.th.get_unchecked(hh) };
+            let c = (e & self.pmask) as usize;
+            if e != 0 && (e ^ htag) & !self.pmask == 0 && rd64(s, c) == rd64(s, i) {
+                let l = extend(s, c, i, 8);
+                if best.is_none_or(|b| worth(l, i - c, false) > worth(b.1, i - b.0, false)) {
+                    best = Some((c, l));
+                }
+            }
+        }
         best
     }
 }
@@ -616,32 +638,49 @@ const STRONG: Effort = Effort { hb: 18, l2: 64, skip: 14 };
 
 /// Parse into literals and sequences: greedy, optionally one step lazy.
 fn parse(s: &[u8], strong: bool) -> Parsed {
+    parse_from(s, 0, strong)
+}
+
+/// `parse` of s[start..]: the bytes before `start` are history its matches may copy from.
+fn parse_from(s: &[u8], start: usize, strong: bool) -> Parsed {
     if strong {
-        return parse_w::<4>(s, STRONG);
+        return parse_w::<4>(s, start, STRONG);
+    }
+    if start > 0 {
+        // the history needs room in the tables (dev NZ_RHB)
+        let e = Effort { hb: knob("NZ_RHB", HASH_BITS as usize) as u32, ..FAST };
+        return parse_w::<1>(s, start, e);
     }
     match knob("NZ_FWAYS", 1) {
-        2 => parse_w::<2>(s, FAST),
-        4 => parse_w::<4>(s, FAST),
-        _ => parse_w::<1>(s, FAST),
+        2 => parse_w::<2>(s, start, FAST),
+        4 => parse_w::<4>(s, start, FAST),
+        _ => parse_w::<1>(s, start, FAST),
     }
 }
 
-fn parse_w<const W: usize>(s: &[u8], e: Effort) -> Parsed {
+fn parse_w<const W: usize>(s: &[u8], start: usize, e: Effort) -> Parsed {
     let n = s.len();
-    let mut out = Parsed::new(n);
+    let mut out = Parsed::new(n - start);
     let lbits = knob("NZ_FLONG", LONG_BITS as usize) as u32;
     // the tables are reused by the thread's next block: fresh ones would be faulted in
     // page by page on every block
-    let (mut t, mut tl) = TABLES.with(|x| std::mem::take(&mut *x.borrow_mut()));
+    let (mut t, mut tl, mut th) = TABLES.with(|x| std::mem::take(&mut *x.borrow_mut()));
     t.clear();
     t.resize((1 << knob("NZ_FHB", e.hb as usize)) * W, 0);
     tl.clear();
     tl.resize(1 << lbits.max(1), 0);
+    let hbits = knob("NZ_HTB", 17) as u32;
+    th.clear();
+    if start > 0 {
+        th.resize(1 << hbits, 0);
+    }
     let mut f = Finder::<W> {
         t,
         bits: knob("NZ_FHB", e.hb as usize) as u32,
         tl,
         lbits: lbits.max(1),
+        th,
+        hbits,
         // positions take the bits a block needs, check bits the rest
         pmask: match usize::BITS - (n.max(2) - 1).leading_zeros() {
             32.. => u32::MAX,
@@ -653,12 +692,33 @@ fn parse_w<const W: usize>(s: &[u8], e: Effort) -> Parsed {
     let ins = knob("NZ_FINS", 0);
     let lazy2 = knob("NZ_FLAZY", 2) >= 2;
     let l2max = knob("NZ_FL2", e.l2);
-    let mut anchor = 0;
+    let mut anchor = start;
     let mut reps = [1usize; REPS];
-    let mut i = 1;
+    let mut i = start.max(1);
+    // the history's positions: every `NZ_HSTEP`-th into the tables, every `NZ_HTS`-th
+    // into the history table (newest wins; position 0 would read as empty)
+    if start > 0 {
+        let step = knob("NZ_HSTEP", 0);
+        let mut q = 0;
+        while step > 0 && q + 8 <= start.min(n) {
+            f.insert(s, q);
+            q += step;
+        }
+        let hs = knob("NZ_HTS", 16).max(1);
+        let mut q = 1;
+        while q + 8 <= start.min(n) {
+            let (hh, htag) = f.hslot(s, q);
+            f.th[hh] = q as u32 | htag;
+            q += hs;
+        }
+    }
+    // the last distance into the history: tried first, where references resume after a
+    // byte or two that differ (dev NZ_RREP)
+    let mut rr = 0usize;
+    let use_rr = start > 0 && knob("NZ_RREP", 1) != 0;
     // a repeat of one of the last two distances first (cheap, and its distance costs
     // nothing), else the hash tables: (start, source, length, is a repeat)
-    let probe = |f: &mut Finder<W>, i: usize, reps: [usize; REPS]| -> Option<(usize, usize, usize, bool)> {
+    let probe = |f: &mut Finder<W>, i: usize, reps: [usize; REPS], rr: usize| -> Option<(usize, usize, usize, bool)> {
         let v = rd32(s, i);
         for r in reps {
             if i >= r && v == rd32(s, i - r) {
@@ -666,23 +726,27 @@ fn parse_w<const W: usize>(s: &[u8], e: Effort) -> Parsed {
                 return Some((i, i - r, extend(s, i - r, i, 4), true));
             }
         }
+        if rr != 0 && i >= rr && v == rd32(s, i - rr) {
+            f.insert(s, i);
+            return Some((i, i - rr, extend(s, i - rr, i, 4), false));
+        }
         f.find(s, i).map(|(c, l)| (i, c, l, false))
     };
     if n >= 16 {
         let limit = n - 8;
         while i < limit {
-            let Some(mut m) = probe(&mut f, i, reps) else {
+            let Some(mut m) = probe(&mut f, i, reps, rr) else {
                 // skip faster through data without matches (one more per 2^skip misses)
                 i += 1 + ((i - anchor) >> skip);
                 continue;
             };
             // one step lazy: a better match at the next position wins over this one
             while lazy && m.2 < 64 && m.0 + 1 < limit {
-                match probe(&mut f, m.0 + 1, reps) {
+                match probe(&mut f, m.0 + 1, reps, rr) {
                     Some(m2) if worth(m2.2, m2.0 - m2.1, m2.3) > worth(m.2, m.0 - m.1, m.3) + 4 => m = m2,
                     _ => {
                         if lazy2 && m.2 < l2max && m.0 + 2 < limit {
-                            if let Some(m2) = probe(&mut f, m.0 + 2, reps) {
+                            if let Some(m2) = probe(&mut f, m.0 + 2, reps, rr) {
                                 if worth(m2.2, m2.0 - m2.1, m2.3) > worth(m.2, m.0 - m.1, m.3) + 8 {
                                     m = m2;
                                     continue;
@@ -701,6 +765,9 @@ fn parse_w<const W: usize>(s: &[u8], e: Effort) -> Parsed {
                 len += 1;
             }
             let d = st - cs;
+            if use_rr && cs < start {
+                rr = d;
+            }
             let code = use_dist(&mut reps, d);
             let dist = if code < REPS { code as u32 } else { (REPS + d) as u32 };
             out.lits(s, anchor, st);
@@ -726,11 +793,11 @@ fn parse_w<const W: usize>(s: &[u8], e: Effort) -> Parsed {
         }
     }
     out.lits(s, anchor, n);
-    TABLES.with(|x| *x.borrow_mut() = (f.t, f.tl));
+    TABLES.with(|x| *x.borrow_mut() = (f.t, f.tl, f.th));
     out
 }
 
-thread_local!(static TABLES: std::cell::RefCell<(Vec<u32>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) });
+thread_local!(static TABLES: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) });
 
 /// The first literals after a match are coded as their difference from the byte at the
 /// match's distance (data that matched often differs in a counter or a field, and only
@@ -930,6 +997,12 @@ pub fn compress(s: &[u8]) -> Vec<u8> {
     code(parse(s, false), false)
 }
 
+/// `compress` of s[start..], whose matches may also copy from the history s[..start]
+/// (`decompress_with` takes the same history back).
+pub fn compress_from(s: &[u8], start: usize, strong: bool) -> Vec<u8> {
+    code(parse_from(s, start, strong), false)
+}
+
 /// `compress`, with the slower, stronger match finder.
 pub fn compress_strong(s: &[u8]) -> Vec<u8> {
     code(parse(s, true), false)
@@ -1050,7 +1123,13 @@ fn huff_decode(mut br: BitR, t: &[u16], n: usize) -> Result<Vec<u8>, String> {
 }
 
 pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
+    decompress_with(src, &[], n)
+}
+
+/// `decompress` of a block packed by `compress_from` with history `hist`.
+pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, String> {
     let e = || "corrupt LZ block".to_string();
+    let base = hist.len();
     let mut r = src;
     let n_seq = read_varint(&mut r).map_err(|_| e())? as usize;
     let n_lit = read_varint(&mut r).map_err(|_| e())? as usize;
@@ -1136,13 +1215,14 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     }
     // sequences: copies run 16 bytes at a time into slack past the end (written over
     // later, never read before that)
-    let cap = n + 32;
+    let cap = base + n + 32;
     let mut out: Vec<u8> = crate::pool::take(cap);
+    out.extend_from_slice(hist);
     let lsrc: &[u8] = if raw { brs[0].b } else { &lits };
     // literal runs ending at least 16 bytes before this are copied 16 bytes at a time
     let wild = lsrc.len().saturating_sub(16);
     let o = out.as_mut_ptr();
-    let mut ol = 0usize;
+    let mut ol = base;
     let mut br = crate::seqc::Dec::new(seq_src);
     let mut lp = 0usize;
     let (mut p0, mut p1) = (0usize, 0usize);
@@ -1150,7 +1230,7 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     let mut last = 0usize;
     let mut reps = [1usize; REPS];
     for _ in 0..n_seq {
-        let (lit, len, dc, nd) = br.seq(ol).ok_or_else(e)?;
+        let (lit, len, dc, nd) = br.seq(ol - base).ok_or_else(e)?;
         let d = if dc < REPS {
             reps[..=dc].rotate_right(1);
             reps[0]
@@ -1160,7 +1240,7 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
             nd
         };
         let k = if last == 0 { 0 } else { lit.min(DLIT) };
-        if lit - k > n_lit - lp || lit + len > n - ol || d == 0 || d > ol + lit || (k > 0 && (p0 >= n_d0 || k - 1 > n_d1 - p1)) {
+        if lit - k > n_lit - lp || lit + len > base + n - ol || d == 0 || d > ol + lit || (k > 0 && (p0 >= n_d0 || k - 1 > n_d1 - p1)) {
             return Err(e());
         }
         // safety: lp + lit - k <= n_lit (wild copies only end before lsrc.len()), ol + lit + len <= n (out
@@ -1219,9 +1299,9 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
         last = d;
     }
     // the last literal run: its first ones are differences too when it follows a match
-    let k = if last == 0 { 0 } else { (n - ol).min(DLIT) };
+    let k = if last == 0 { 0 } else { (base + n - ol).min(DLIT) };
     let rest = n_lit - lp;
-    if br.overrun() || ol + k + rest != n || p0 + (k > 0) as usize != n_d0 || p1 + k.saturating_sub(1) != n_d1 {
+    if br.overrun() || ol + k + rest != base + n || p0 + (k > 0) as usize != n_d0 || p1 + k.saturating_sub(1) != n_d1 {
         return Err(e());
     }
     unsafe {
@@ -1232,8 +1312,11 @@ pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
             ol += 1;
         }
         std::ptr::copy_nonoverlapping(lsrc.as_ptr().add(lp), o.add(ol), rest);
-        // every byte of 0..n was written above
-        out.set_len(n);
+        // every byte of 0..base + n was written above
+        out.set_len(base + n);
+    }
+    if base > 0 {
+        out.drain(..base);
     }
     crate::pool::give(lits);
     crate::pool::give(d0);
