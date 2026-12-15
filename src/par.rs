@@ -3,6 +3,139 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
+/// Starts a named thread. The closure is boxed: std's spawn code is then compiled once
+/// per result type, not once per closure.
+pub fn spawn<R: Send + 'static>(name: &str, f: impl FnOnce() -> R + Send + 'static) -> std::io::Result<std::thread::JoinHandle<R>> {
+    spawn_boxed(name, Box::new(f))
+}
+
+fn spawn_boxed<R: Send + 'static>(name: &str, f: Box<dyn FnOnce() -> R + Send>) -> std::io::Result<std::thread::JoinHandle<R>> {
+    std::thread::Builder::new().name(name.into()).spawn(f)
+}
+
+/// A thread that must start (nzip cannot go on without it).
+pub fn started<H>(h: std::io::Result<H>) -> H {
+    // (Display, not `expect`: that would compile in io::Error's Debug printing)
+    h.unwrap_or_else(|e| panic!("cannot start a thread: {e}"))
+}
+
+/// `spawn` in a scope; the thread must start.
+pub fn spawn_in<'s, 'e, R: Send + 's>(sc: &'s std::thread::Scope<'s, 'e>, name: &str, f: impl FnOnce() -> R + Send + 's) -> std::thread::ScopedJoinHandle<'s, R> {
+    spawn_in_boxed(sc, name, Box::new(f))
+}
+
+fn spawn_in_boxed<'s, 'e, R: Send + 's>(sc: &'s std::thread::Scope<'s, 'e>, name: &str, f: Box<dyn FnOnce() -> R + Send + 's>) -> std::thread::ScopedJoinHandle<'s, R> {
+    started(std::thread::Builder::new().name(name.into()).spawn_scoped(sc, f))
+}
+
+/// A channel between threads: like std's mpsc, but one small type (std's has three kinds
+/// inside, each compiled again for every message type). Up to `cap` messages wait; a send
+/// beyond that waits for room. Either side's error means the other side is gone.
+pub fn channel<T>(cap: usize) -> (Tx<T>, Rx<T>) {
+    let c = std::sync::Arc::new(Chan {
+        q: Mutex::new(ChanQ { items: std::collections::VecDeque::new(), senders: 1, open: true }),
+        filled: std::sync::Condvar::new(),
+        room: std::sync::Condvar::new(),
+        cap: cap.max(1),
+    });
+    (Tx(c.clone()), Rx(c))
+}
+
+struct Chan<T> {
+    q: Mutex<ChanQ<T>>,
+    /// receivers wait here for a message, senders for room (each wakes one thread)
+    filled: std::sync::Condvar,
+    room: std::sync::Condvar,
+    cap: usize,
+}
+
+struct ChanQ<T> {
+    items: std::collections::VecDeque<T>,
+    senders: usize,
+    /// the receiver is still there
+    open: bool,
+}
+
+pub struct Tx<T>(std::sync::Arc<Chan<T>>);
+pub struct Rx<T>(std::sync::Arc<Chan<T>>);
+
+impl<T> Tx<T> {
+    /// Hands `v` over (waiting for room); the message back if the receiver is gone.
+    pub fn send(&self, v: T) -> Result<(), T> {
+        let mut q = self.0.q.lock().unwrap();
+        while q.open && q.items.len() >= self.0.cap {
+            q = self.0.room.wait(q).unwrap();
+        }
+        if !q.open {
+            return Err(v);
+        }
+        q.items.push_back(v);
+        drop(q);
+        self.0.filled.notify_one();
+        Ok(())
+    }
+}
+
+impl<T> Clone for Tx<T> {
+    fn clone(&self) -> Tx<T> {
+        self.0.q.lock().unwrap().senders += 1;
+        Tx(self.0.clone())
+    }
+}
+
+impl<T> Drop for Tx<T> {
+    fn drop(&mut self) {
+        let last = {
+            let mut q = self.0.q.lock().unwrap();
+            q.senders -= 1;
+            q.senders == 0
+        };
+        if last {
+            // every waiting receiver sees the end
+            self.0.filled.notify_all();
+        }
+    }
+}
+
+impl<T> Rx<T> {
+    /// The next message, waiting for one; Err once it is empty and every sender is gone.
+    /// (Several threads may share one receiver.)
+    pub fn recv(&self) -> Result<T, ()> {
+        let mut q = self.0.q.lock().unwrap();
+        loop {
+            if let Some(v) = q.items.pop_front() {
+                drop(q);
+                self.0.room.notify_one();
+                return Ok(v);
+            }
+            if q.senders == 0 {
+                return Err(());
+            }
+            q = self.0.filled.wait(q).unwrap();
+        }
+    }
+}
+
+impl<T> Drop for Rx<T> {
+    fn drop(&mut self) {
+        let left = {
+            let mut q = self.0.q.lock().unwrap();
+            q.open = false;
+            // what is left goes with the last side
+            std::mem::take(&mut q.items)
+        };
+        drop(left);
+        self.0.room.notify_all();
+    }
+}
+
+impl<T> Iterator for Rx<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.recv().ok()
+    }
+}
+
 /// CPU tokens: at most `limit` threads do work at once, across all nested `map` calls.
 /// The calling thread of a `map` always works (it already holds a token: the main thread's
 /// own, or the one it took as a helper); helpers take a token per item and give it back
@@ -15,9 +148,34 @@ pub fn set_threads(n: usize) {
     FREE.store(n.max(1) as isize - 1, Ordering::SeqCst);
 }
 
+/// Urgent work (planning, which every block waits on) takes freed tokens first: others
+/// leave as many free as urgent threads wait for.
+static URGENT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static URG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn urgent_if<R>(u: bool, f: impl FnOnce() -> R) -> R {
+    if u { urgent(f) } else { f() }
+}
+
+/// Runs `f` as urgent work: its maps' helpers get tokens before other threads.
+pub fn urgent<R>(f: impl FnOnce() -> R) -> R {
+    let was = URG.with(|u| u.replace(true));
+    let r = f();
+    URG.with(|u| u.set(was));
+    r
+}
+
+fn is_urgent() -> bool {
+    URG.with(|u| u.get())
+}
+
 fn take() -> bool {
+    let keep = if is_urgent() { 0 } else { URGENT.load(Ordering::Acquire) as isize };
     let mut f = FREE.load(Ordering::Relaxed);
-    while f > 0 {
+    while f > keep {
         match FREE.compare_exchange_weak(f, f - 1, Ordering::Acquire, Ordering::Relaxed) {
             Ok(_) => return true,
             Err(v) => f = v,
@@ -28,6 +186,73 @@ fn take() -> bool {
 
 fn give() {
     FREE.fetch_add(1, Ordering::Release);
+    if WAITERS.load(Ordering::Acquire) > 0 {
+        let _g = WAIT.lock().unwrap();
+        // an urgent waiter may be any of them
+        if URGENT.load(Ordering::Acquire) > 0 {
+            WAKE.notify_all();
+        } else {
+            WAKE.notify_one();
+        }
+    }
+}
+
+/// Threads waiting for a token sleep here until one is handed back (polling with short
+/// sleeps cost a fifth of the CPU once blocks were split among many helpers).
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+static WAIT: Mutex<()> = Mutex::new(());
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Takes a token, waiting for one, unless `gone()` first says the wait is pointless
+/// (then false).
+fn take_or(gone: impl Fn() -> bool) -> bool {
+    for _ in 0..64 {
+        if take() {
+            return true;
+        }
+        if gone() {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    let urg = is_urgent();
+    loop {
+        WAITERS.fetch_add(1, Ordering::AcqRel);
+        if urg {
+            URGENT.fetch_add(1, Ordering::AcqRel);
+        }
+        let g = WAIT.lock().unwrap();
+        // checked under the lock: a token handed back after this notifies (give locks)
+        let got = take();
+        if !got && !gone() {
+            drop(WAKE.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap());
+        } else {
+            drop(g);
+        }
+        WAITERS.fetch_sub(1, Ordering::AcqRel);
+        if urg {
+            URGENT.fetch_sub(1, Ordering::AcqRel);
+        }
+        if got || take() {
+            return true;
+        }
+        if gone() {
+            // a wake-up meant for a thread that still wants one
+            if FREE.load(Ordering::Relaxed) > 0 && WAITERS.load(Ordering::Acquire) > 0 {
+                let _g = WAIT.lock().unwrap();
+                WAKE.notify_one();
+            }
+            return false;
+        }
+    }
+}
+
+/// Wakes every waiting thread, to look again whether its work is gone.
+fn wake_all() {
+    if WAITERS.load(Ordering::Acquire) > 0 {
+        let _g = WAIT.lock().unwrap();
+        WAKE.notify_all();
+    }
 }
 
 thread_local! {
@@ -46,15 +271,7 @@ fn set_held(v: bool) {
 
 /// Waits for a free CPU token and takes it.
 fn wait_token() {
-    let mut spins = 0u32;
-    while !take() {
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-    }
+    take_or(|| false);
 }
 
 /// Runs `f` holding a CPU token, taking one first if this thread has none.
@@ -73,20 +290,9 @@ pub fn with_token<R>(f: impl FnOnce() -> R) -> R {
 /// Runs item indices from `next` until none are left; helpers hold a token per item.
 fn drain(next: &AtomicUsize, n: usize, helper: bool, mut work: impl FnMut(usize)) {
     loop {
-        if helper {
-            // wait for a free core, unless the work is gone
-            let mut spins = 0u32;
-            while !take() {
-                if next.load(Ordering::Relaxed) >= n {
-                    return;
-                }
-                spins += 1;
-                if spins < 64 {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                }
-            }
+        // wait for a free core, unless the work is gone
+        if helper && !take_or(|| next.load(Ordering::Relaxed) >= n) {
+            return;
         }
         let i = next.fetch_add(1, Ordering::Relaxed);
         if i < n {
@@ -179,11 +385,15 @@ mod pool {
                 q.tasks.push_back(Task { run, left: &*left });
             }
             let spawn = q.tasks.len().saturating_sub(q.idle);
+            let idle = q.idle;
             drop(q);
             for _ in 0..spawn {
-                let _ = std::thread::Builder::new().name("nz-pool".into()).spawn(worker);
+                let _ = super::spawn("nz-pool", worker);
             }
-            CV.notify_all();
+            // one idle thread per task (waking them all made them queue on the lock)
+            for _ in 0..k.min(idle) {
+                CV.notify_one();
+            }
             Helpers { left }
         }
 
@@ -198,6 +408,10 @@ mod pool {
             drop(q);
             if gone > 0 {
                 self.left.n.fetch_sub(gone, Ordering::AcqRel);
+            }
+            // helpers still waiting for a core: their work is all handed out
+            if self.left.n.load(Ordering::Acquire) > 0 {
+                super::wake_all();
             }
             while self.left.n.load(Ordering::Acquire) > 0 {
                 std::thread::park();
@@ -250,10 +464,13 @@ fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U +
     let fin = AtomicUsize::new(0);
     let mut out: Vec<Option<U>> = (0..n).map(|_| None).collect();
     let slots: Vec<Mutex<&mut Option<U>>> = out.iter_mut().map(Mutex::new).collect();
+    let urg = is_urgent();
     let run = |helper: bool| {
-        drain(&next, n, helper, |i| {
-            **slots[i].lock().unwrap() = Some(f(&items[i]));
-            fin.fetch_add(1, Ordering::Release);
+        urgent_if(urg, || {
+            drain(&next, n, helper, |i| {
+                **slots[i].lock().unwrap() = Some(f(&items[i]));
+                fin.fetch_add(1, Ordering::Release);
+            })
         })
     };
     let mut lent = false;
@@ -303,20 +520,17 @@ pub fn pipeline<J: Send, R: Send>(
     work: impl Fn(J) -> R + Sync,
     mut done: impl FnMut(R) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use std::collections::BTreeMap;
-    use std::sync::mpsc;
     let workers = workers.max(1);
-    let (job_tx, job_rx) = mpsc::channel::<(usize, J)>();
-    let (res_tx, res_rx) = mpsc::channel::<(usize, R)>();
-    let job_rx = Mutex::new(job_rx);
+    let (job_tx, job_rx) = channel::<(usize, J)>(usize::MAX);
+    let (res_tx, res_rx) = channel::<(usize, R)>(usize::MAX);
     give();
     let r = std::thread::scope(|s| {
         for _ in 0..workers {
             let res_tx = res_tx.clone();
             let (job_rx, work) = (&job_rx, &work);
-            std::thread::Builder::new().name("nz-work".into()).spawn_scoped(s, move || {
+            spawn_in(s, "nz-work", move || {
                 loop {
-                    let job = job_rx.lock().unwrap().recv();
+                    let job = job_rx.recv();
                     let Ok((i, j)) = job else { break };
                     // without `tokens`, a job starts at once and takes a token only for
                     // the work inside it (decoding: every block's pieces get queued early)
@@ -333,16 +547,18 @@ pub fn pipeline<J: Send, R: Send>(
                         break;
                     }
                 }
-            }).expect("spawn");
+            });
         }
         drop(res_tx);
         let mut sent = 0usize;
         let mut out = 0usize;
-        let mut parked: BTreeMap<usize, R> = BTreeMap::new();
+        // results in order from `out` on (None: not in yet), and how many are in
+        let mut parked: std::collections::VecDeque<Option<R>> = std::collections::VecDeque::new();
+        let mut in_park = 0usize;
         let mut eof = false;
         let res = (|| -> std::io::Result<()> {
             loop {
-                while !eof && sent - out - parked.len() < workers && parked.len() < ahead {
+                while !eof && sent - out - in_park < workers && in_park < ahead {
                     match next()? {
                         Some(j) => {
                             job_tx.send((sent, j)).map_err(|_| std::io::Error::other("worker gone"))?;
@@ -355,8 +571,14 @@ pub fn pipeline<J: Send, R: Send>(
                     return Ok(());
                 }
                 let (i, r) = res_rx.recv().map_err(|_| std::io::Error::other("worker gone"))?;
-                parked.insert(i, r);
-                while let Some(r) = parked.remove(&out) {
+                if parked.len() <= i - out {
+                    parked.resize_with(i - out + 1, || None);
+                }
+                parked[i - out] = Some(r);
+                in_park += 1;
+                while let Some(Some(_)) = parked.front() {
+                    let r = parked.pop_front().flatten().unwrap();
+                    in_park -= 1;
                     out += 1;
                     done(r)?;
                 }

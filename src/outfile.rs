@@ -252,7 +252,7 @@ mod imp {
         }
         WFD.store(fds[1], Ordering::Relaxed);
         let rfd = fds[0];
-        let spawned = std::thread::Builder::new().name("nzip-signal".into()).spawn(move || {
+        let spawned = crate::par::spawn("nzip-signal", move || {
             let mut b = 0u8;
             loop {
                 let r = unsafe { read(rfd, (&mut b as *mut u8).cast(), 1) };

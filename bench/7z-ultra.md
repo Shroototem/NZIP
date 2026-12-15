@@ -77,3 +77,8 @@ Whole tree (`~/Downloads/lodestone-minecraft-launcher`, 107.3 GB), measured by t
 | technic.ico | 15,086 | 1,804 |
 | scene-snow-2.svg | 10,419 | 3,022 |
 | record.sh | 9,006 | 3,562 |
+
+Whole tree again on 2026-12-14, after it grew to 121,531,111,900 bytes (125,117 files,
+18,239 folders): 17,815,633,416 bytes in 37 min 42 s (2,262 s), 7-Zip 26.06, started with
+the tree dropped from the page cache (read from the SATA SSD). Archive kept as
+`~/Downloads/lodestone-minecraft-launcher-37m42s.7z`. Decompress not measured.

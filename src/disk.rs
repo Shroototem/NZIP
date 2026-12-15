@@ -73,15 +73,18 @@ fn sync_range(f: &File, off: u64, len: u64, wait: bool) {
 fn sync_range(_: &File, _: u64, _: u64, _: bool) {}
 
 /// Something that holds an open file a write was made to.
-pub trait Handle {
+pub trait Handle: Send + Sync {
     fn file(&self) -> &File;
 }
 
-impl Handle for std::sync::Arc<File> {
+impl Handle for File {
     fn file(&self) -> &File {
         self
     }
 }
+
+/// A file a write was made to, kept open until the write is on the disk.
+pub type Written = std::sync::Arc<dyn Handle>;
 
 /// Most writes a writer keeps track of (each holds its file open).
 const MAX_ENTRIES: usize = 64;
@@ -113,29 +116,29 @@ fn over(own: u64, cap: u64, flight: u64) -> bool {
 /// the disk are made by a helper thread: on some file systems (btrfs with compression)
 /// starting writeback takes as long as the write itself, and the writer should not wait
 /// for it. The helper starts when the first write needs it.
-pub struct Behind<T: Handle + Send + 'static> {
+pub struct Behind {
     cap: u64,
     own: Count,
-    tx: Option<std::sync::mpsc::Sender<(T, u64, u64)>>,
+    tx: Option<crate::par::Tx<(Written, u64, u64)>>,
     helper: Option<std::thread::JoinHandle<()>>,
 }
 
-impl<T: Handle + Send + 'static> Behind<T> {
+impl Behind {
     /// `cap`: this writer's share of `IN_FLIGHT`.
-    pub fn new(cap: u64) -> Behind<T> {
+    pub fn new(cap: u64) -> Behind {
         Behind { cap: cap.max(8 << 20), own: Default::default(), tx: None, helper: None }
     }
 
     /// Records a write of [off, off + len) to `f` (already made): has it started on its
     /// way, then waits while this writer must (see `over`).
-    pub fn wrote(&mut self, f: T, off: u64, len: u64) {
+    pub fn wrote(&mut self, f: Written, off: u64, len: u64) {
         if len == 0 || !REAL.load(Ordering::Relaxed) {
             return;
         }
         if self.tx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = crate::par::channel(usize::MAX);
             let (own, cap) = (self.own.clone(), self.cap);
-            let h = std::thread::Builder::new().name("nz-flush".into()).spawn(move || flush(rx, cap, own));
+            let h = crate::par::spawn("nz-flush", move || flush(rx, cap, own));
             match h {
                 Ok(h) => (self.tx, self.helper) = (Some(tx), Some(h)),
                 // no thread: start it here
@@ -163,7 +166,7 @@ impl<T: Handle + Send + 'static> Behind<T> {
     }
 }
 
-impl<T: Handle + Send + 'static> Drop for Behind<T> {
+impl Drop for Behind {
     fn drop(&mut self) {
         self.finish();
     }
@@ -171,8 +174,8 @@ impl<T: Handle + Send + 'static> Drop for Behind<T> {
 
 /// The helper: starts each write on its way, and waits for the oldest while its writer
 /// must wait (see `over`).
-fn flush<T: Handle>(rx: std::sync::mpsc::Receiver<(T, u64, u64)>, cap: u64, own: Count) {
-    let mut q: std::collections::VecDeque<(T, u64, u64)> = Default::default();
+fn flush(rx: crate::par::Rx<(Written, u64, u64)>, cap: u64, own: Count) {
+    let mut q: std::collections::VecDeque<(Written, u64, u64)> = Default::default();
     let mut bytes = 0;
     while let Ok((f, off, len)) = rx.recv() {
         start(f.file(), off, len);
@@ -210,7 +213,7 @@ pub fn watch(path: &Path) {
     if pct >= 100 {
         return;
     }
-    let _ = std::thread::Builder::new().name("nzip-disk".into()).spawn(move || sample(&stat, pct));
+    let _ = crate::par::spawn("nzip-disk", move || sample(&stat, pct));
 }
 
 /// Samples per decision window, and the time between samples (= one pause).
@@ -307,7 +310,7 @@ fn unescape(s: &str) -> String {
 pub struct Paced {
     f: std::sync::Arc<File>,
     pos: u64,
-    behind: Behind<std::sync::Arc<File>>,
+    behind: Behind,
 }
 
 impl Paced {
@@ -318,7 +321,7 @@ impl Paced {
     /// The file back (the caller syncs it).
     pub fn into_inner(mut self) -> File {
         self.behind.finish();
-        std::sync::Arc::try_unwrap(self.f).expect("no other holders of the archive file")
+        std::sync::Arc::try_unwrap(self.f).ok().expect("no other holders of the archive file")
     }
 }
 

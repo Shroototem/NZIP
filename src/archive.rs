@@ -35,7 +35,7 @@ use std::io::{self, Read, Seek, Write};
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
 use crate::pool::Buf;
 
@@ -64,9 +64,7 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     let parts: Vec<Vec<Entry>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..n)
             .map(|_| {
-                std::thread::Builder::new()
-                    .name("nz-scan".into())
-                    .spawn_scoped(sc, || {
+                crate::par::spawn_in(sc, "nz-scan", || {
                         let mut out = Vec::new();
                         loop {
                             let d = {
@@ -98,7 +96,6 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
                             cv.notify_all();
                         }
                     })
-                    .expect("spawn")
             })
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -341,7 +338,7 @@ fn elf_cuts(p: &Path, ranges: &[(u64, u64)]) -> Vec<u64> {
         return Vec::new();
     }
     // (file offset, kind): 0 code, 1 strings, 2 other
-    let mut secs: Vec<(u64, u8)> = (0..shnum as usize)
+    let secs: Vec<(u64, u8)> = (0..shnum as usize)
         .filter_map(|i| {
             let b = &t[i * shentsize as usize..];
             let typ = u32::from_le_bytes(b[4..8].try_into().unwrap());
@@ -352,7 +349,9 @@ fn elf_cuts(p: &Path, ranges: &[(u64, u64)]) -> Vec<u64> {
             Some((off, if flags & 4 != 0 { 0 } else if typ == 3 || flags & 0x20 != 0 { 1 } else { 2 }))
         })
         .collect();
-    secs.sort_unstable();
+    let mut keyed: Vec<(u128, u64)> = secs.iter().map(|&(off, kind)| (off as u128, kind as u64)).collect();
+    crate::sys::sort_keyed(&mut keyed);
+    let secs = keyed.iter().map(|&(off, kind)| (off as u64, kind as u8));
     let mut out = Vec::new();
     let mut prev = u8::MAX;
     for (off, kind) in secs {
@@ -415,6 +414,12 @@ struct PlanState {
     /// stream bytes planned so far
     decided: u64,
     done: bool,
+    /// every file byte is read (what is left to plan and pack waits on no disk)
+    read_all: bool,
+    /// file bytes in all, read so far, and when reading began: how long the disk has left
+    file_total: u64,
+    file_read: u64,
+    read_t0: Option<std::time::Instant>,
     stop: bool,
     err: Option<(io::ErrorKind, String)>,
 }
@@ -430,17 +435,13 @@ struct RoundMem {
 
 /// Bytes of round memory kept for the compressor.
 static HELD: AtomicU64 = AtomicU64::new(0);
-/// Spare round buffers (fresh memory is zeroed and mapped page by page).
-static SPARE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Spare round buffers: a few, the round being read, the one being planned, the one the
+/// compressor reads.
+static SPARE: crate::pool::Pool = crate::pool::Pool::new(4, 0);
 
 impl RoundMem {
     fn new(len: usize) -> RoundMem {
-        let spare = {
-            let mut f = SPARE.lock().unwrap();
-            let best = f.iter().enumerate().filter(|(_, v)| v.capacity() >= len).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
-            best.map(|i| f.swap_remove(i))
-        };
-        let mut buf = spare.unwrap_or_else(|| {
+        let mut buf = SPARE.take_fit(len).unwrap_or_else(|| {
             // fresh memory from the OS is already zero: no pass to clear it
             let mut v = vec![0u8; len];
             crate::sys::huge_pages(&mut v);
@@ -474,11 +475,7 @@ impl Drop for RoundMem {
         if self.held {
             HELD.fetch_sub(self.buf.len() as u64, Ordering::AcqRel);
         }
-        let mut f = SPARE.lock().unwrap();
-        // a few: the round being read, the one being planned, the one the compressor reads
-        if f.len() < 4 {
-            f.push(std::mem::take(&mut self.buf));
-        }
+        SPARE.give(std::mem::take(&mut self.buf));
     }
 }
 
@@ -603,6 +600,17 @@ impl crate::container::Source for Plan {
             return Err(io::Error::new(*k, m.clone()));
         }
         Ok(st.done.then_some(st.decided))
+    }
+    fn reading_for(&self, us: u64) -> bool {
+        let st = self.st.lock().unwrap();
+        if st.read_all || st.done || st.file_read == 0 {
+            return false;
+        }
+        let Some(t0) = st.read_t0 else { return false };
+        // at the rate so far
+        let el = t0.elapsed().as_micros() as u64;
+        let left = st.file_total.saturating_sub(st.file_read) as u128 * el as u128 / st.file_read as u128;
+        left > us as u128
     }
     fn cuts(&self, from: u64, to: u64) -> Vec<(u64, u8)> {
         let st = self.st.lock().unwrap();
@@ -744,13 +752,14 @@ fn plan_rounds(entries: &[Entry], threads: usize, plan: &Plan) -> io::Result<(u6
     std::thread::scope(|sc| {
         if !files.is_empty() {
             for _ in 0..READ_AHEAD_THREADS {
-                std::thread::Builder::new().name("nz-ahead".into()).spawn_scoped(sc, || read_ahead(&files, &at, &ra)).expect("spawn");
+                crate::par::spawn_in(sc, "nz-ahead", || read_ahead(&files, &at, &ra));
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<io::Result<Loaded>>(1);
+        let (tx, rx) = crate::par::channel::<io::Result<Loaded>>(1);
         let (ra, plan_ref) = (&ra, plan);
-        std::thread::Builder::new().name("nz-load".into()).spawn_scoped(sc, move || load_rounds(entries, threads, plan_ref, ra, tx)).expect("spawn");
-        let r = plan_rounds_in(entries, threads, plan, rx);
+        // planning paces every block: its helpers get cores first
+        crate::par::spawn_in(sc, "nz-load", move || crate::par::urgent(|| load_rounds(entries, threads, plan_ref, ra, tx)));
+        let r = crate::par::urgent(|| plan_rounds_in(entries, threads, plan, rx));
         ra.quit.store(true, Ordering::Release);
         r
     })
@@ -918,7 +927,7 @@ fn unpack_round(buf: &[u8], at: &[FileAt], cand: &[Bundle], threads: usize) -> R
 /// The loader: cuts the folder into rounds, reads each into memory, finds the files equal
 /// to an earlier file (only files that share a size are compared; every match is confirmed
 /// byte by byte) and chunks the rest for dedup, one round ahead of the planner.
-fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: mpsc::SyncSender<io::Result<Loaded>>) {
+fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: crate::par::Tx<io::Result<Loaded>>) {
     use std::collections::HashMap;
     use std::collections::hash_map::Entry as Slot;
     let mut by_size: HashMap<u64, u32> = HashMap::new();
@@ -937,6 +946,11 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
     // the read-ahead's depth (see READ_AHEAD), at most an eighth of the RAM budget
     let mut depth = READ_AHEAD;
     let max_depth = (crate::sys::mem_budget() / 8).max(READ_AHEAD);
+    {
+        let mut st = plan.st.lock().unwrap();
+        st.file_total = entries.iter().filter(|e| !e.dir).map(|e| e.size).sum();
+        st.read_t0 = Some(std::time::Instant::now());
+    }
     let mut run = || -> io::Result<()> {
         loop {
             if plan.st.lock().unwrap().stop {
@@ -968,6 +982,11 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
                 ahead(read + len);
                 let at = vec![(i, off, len, 0)];
                 let (mem, missed) = load(entries, &at, len as usize)?;
+                {
+                    let mut st = plan.st.lock().unwrap();
+                    st.file_read = read + len;
+                    st.read_all |= off + len >= e.size && i + 1 >= entries.len();
+                }
                 past(read + len, missed);
                 let chunks = crate::dedup::chunk(&[&mem.buf[..]], threads);
                 read += len;
@@ -1023,6 +1042,11 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
                         pos += entries[i].size as usize;
                     }
                     let (mem, missed) = load(entries, &at, pos)?;
+                    {
+                        let mut st = plan.st.lock().unwrap();
+                        st.file_read = read + bytes;
+                        st.read_all |= b >= entries.len();
+                    }
                     past(read + bytes, missed);
                     let data = |k: usize| &mem.buf[at[k].3..at[k].3 + at[k].2 as usize];
                     let k_of = |i: usize| at.binary_search_by_key(&i, |x| x.0).ok();
@@ -1052,7 +1076,9 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
                             dups.push((j, i));
                         }
                     }
-                    dups.sort_unstable();
+                    let mut keyed: Vec<(u128, u64)> = dups.iter().map(|&(j, i)| (j as u128, i as u64)).collect();
+                    crate::sys::sort_keyed(&mut keyed);
+                    let dups: Vec<(usize, usize)> = keyed.iter().map(|&(j, i)| (j as usize, i as usize)).collect();
                     let is_dup = |i: usize| dups.binary_search_by_key(&i, |d| d.0).is_ok();
                     // the files that go to dedup (unpacked bundles by their stream bytes), and
                     // their chunks
@@ -1141,7 +1167,7 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: m
 /// the round's manifest and literal bytes go into the plan. Returns the bytes left out of
 /// the stream (duplicate files, repeated pieces); an error ends the plan and reaches the
 /// compressor.
-fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: mpsc::Receiver<io::Result<Loaded>>) -> io::Result<(u64, u64, u64)> {
+fn plan_rounds_in(entries: &[Entry], threads: usize, plan: &Plan, rx: crate::par::Rx<io::Result<Loaded>>) -> io::Result<(u64, u64, u64)> {
     let est = entries.iter().filter(|e| !e.dir && e.size >= crate::dedup::MIN_FILE).map(|e| e.size).sum();
     let mut dedup = crate::dedup::Dedup::new(est);
     let mut dup: Vec<Option<usize>> = vec![None; entries.len()];
@@ -1519,10 +1545,10 @@ struct Worker {
     gather: Vec<u8>,
     readers: Vec<(Arc<Src>, File)>,
     /// writes on their way to the disk (bounded, see disk.rs)
-    behind: crate::disk::Behind<Arc<Target>>,
+    behind: crate::disk::Behind,
 }
 
-impl crate::disk::Handle for Arc<Target> {
+impl crate::disk::Handle for Target {
     fn file(&self) -> &File {
         // only files that were written to get here
         self.file.get().expect("written file is open")
@@ -1665,7 +1691,7 @@ impl Worker {
         crate::sys::write_vec_at(f, &parts, job.off, &mut self.gather)?;
         let len: usize = parts.iter().map(|p| p.len()).sum();
         job.pending.done.store(job.off + len as u64, Ordering::Release);
-        self.behind.wrote(job.t.clone(), job.off, len as u64);
+        self.behind.wrote(job.t.clone() as crate::disk::Written, job.off, len as u64);
         Ok(())
     }
 }
@@ -1684,7 +1710,7 @@ struct Shared {
 /// writes into one file take turns in the kernel anyway, so this keeps every writer on its
 /// own file, and several files are written at once while the next blocks decode.
 struct Writers {
-    tx: Vec<mpsc::Sender<Job>>,
+    tx: Vec<crate::par::Tx<Job>>,
     sh: Arc<Shared>,
     /// most held by queued writes before `send` waits
     cap: u64,
@@ -1707,11 +1733,11 @@ impl Writers {
         let mut tx = Vec::with_capacity(n);
         let threads = (0..n)
             .map(|i| {
-                let (t, rx) = mpsc::channel::<Job>();
+                let (t, rx) = crate::par::channel::<Job>(usize::MAX);
                 tx.push(t);
                 let sh = sh.clone();
                 let cache = crate::unity::SharedView { shared: blocks.clone(), packed: Vec::new() };
-                std::thread::Builder::new().name("nz-unpack".into()).spawn(move || {
+                crate::par::spawn("nz-unpack", move || {
                     let mut me = Worker { back: Vec::new(), cache, threads, gather: Vec::new(), readers: Vec::new(), behind: crate::disk::Behind::new(crate::disk::IN_FLIGHT / n as u64) };
                     while let Ok(job) = rx.recv() {
                         let (cost, held) = (job.cost(), job.held());
@@ -1729,7 +1755,7 @@ impl Writers {
                     }
                 })
             })
-            .map(|h| h.expect("spawn"))
+            .map(crate::par::started)
             .collect();
         Writers { tx, sh, cap: cap.max(1), next: std::cell::Cell::new(0), threads }
     }
@@ -1779,7 +1805,7 @@ impl Drop for Writers {
 
 /// Writer threads for unpacking with `threads` threads.
 fn writer_threads(threads: usize) -> usize {
-    crate::sys::dev_var("NZ_WR").and_then(|v| v.parse().ok()).unwrap_or((threads / 4).clamp(1, 8))
+    crate::sys::dev_num("NZ_WR", (threads / 4).clamp(1, 8))
 }
 
 /// Bytes of a single file queued for writing.

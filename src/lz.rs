@@ -165,7 +165,10 @@ fn code_lengths_max(freq: &[u32], max: u32) -> Vec<u8> {
         }
         _ => {}
     }
-    syms.sort_by_key(|&s| (freq[s], s));
+    // by (frequency, symbol): every key differs, so the order is the stable sort's
+    let mut keyed: Vec<(u128, u64)> = syms.iter().map(|&s| (((freq[s] as u128) << 64) | s as u128, 0)).collect();
+    crate::sys::sort_keyed(&mut keyed);
+    syms = keyed.iter().map(|k| k.0 as u64 as usize).collect();
     // two-queue Huffman: leaves (sorted) and internal nodes (made in order of weight)
     let m = syms.len();
     let mut w: Vec<u64> = syms.iter().map(|&s| freq[s] as u64).collect();
@@ -473,21 +476,7 @@ fn read64(s: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(s[i..i + 8].try_into().unwrap())
 }
 
-/// `read32` / `read64` for the parser's hot loop, where the caller guarantees the bytes
-/// are in `s` (positions below n - 8).
-#[inline(always)]
-fn rd32(s: &[u8], i: usize) -> u32 {
-    debug_assert!(i + 4 <= s.len());
-    // safety: the caller keeps i + 4 <= s.len()
-    unsafe { (s.as_ptr().add(i) as *const u32).read_unaligned() }.to_le()
-}
-
-#[inline(always)]
-fn rd64(s: &[u8], i: usize) -> u64 {
-    debug_assert!(i + 8 <= s.len());
-    // safety: the caller keeps i + 8 <= s.len()
-    unsafe { (s.as_ptr().add(i) as *const u64).read_unaligned() }.to_le()
-}
+use crate::codec::{rd32, rd64};
 
 #[inline(always)]
 fn extend(s: &[u8], a: usize, b: usize, from: usize) -> usize {
@@ -511,7 +500,7 @@ fn extend(s: &[u8], a: usize, b: usize, from: usize) -> usize {
 /// insert every k-th position inside matches, NZ_FLAZY=2 + NZ_FL2: a second lazy step
 /// for matches shorter than that; ~1% smaller, ~3% slower, so off).
 fn knob(name: &str, def: usize) -> usize {
-    crate::sys::dev_var(name).and_then(|v| v.parse().ok()).unwrap_or(def)
+    crate::sys::dev_num(name, def)
 }
 
 /// Hash table of `ways` most recent positions per 5-byte hash. An entry holds the
@@ -611,16 +600,33 @@ fn worth(len: usize, d: usize, rep: bool) -> i64 {
     4 * len as i64 - if rep { 0 } else { (usize::BITS - d.leading_zeros()) as i64 }
 }
 
+/// Match finder settings: hash table bits, how short a match gets a second lazy look,
+/// how fast misses skip ahead.
+#[derive(Clone, Copy)]
+struct Effort {
+    hb: u32,
+    l2: usize,
+    skip: u32,
+}
+
+const FAST: Effort = Effort { hb: HASH_BITS, l2: 16, skip: 10 };
+/// For cores that would idle otherwise (waiting on the disk): 4 candidates per hash, a
+/// bigger table, a longer second lazy look.
+const STRONG: Effort = Effort { hb: 18, l2: 64, skip: 14 };
+
 /// Parse into literals and sequences: greedy, optionally one step lazy.
-fn parse(s: &[u8]) -> Parsed {
+fn parse(s: &[u8], strong: bool) -> Parsed {
+    if strong {
+        return parse_w::<4>(s, STRONG);
+    }
     match knob("NZ_FWAYS", 1) {
-        2 => parse_w::<2>(s),
-        4 => parse_w::<4>(s),
-        _ => parse_w::<1>(s),
+        2 => parse_w::<2>(s, FAST),
+        4 => parse_w::<4>(s, FAST),
+        _ => parse_w::<1>(s, FAST),
     }
 }
 
-fn parse_w<const W: usize>(s: &[u8]) -> Parsed {
+fn parse_w<const W: usize>(s: &[u8], e: Effort) -> Parsed {
     let n = s.len();
     let mut out = Parsed::new(n);
     let lbits = knob("NZ_FLONG", LONG_BITS as usize) as u32;
@@ -628,12 +634,12 @@ fn parse_w<const W: usize>(s: &[u8]) -> Parsed {
     // page by page on every block
     let (mut t, mut tl) = TABLES.with(|x| std::mem::take(&mut *x.borrow_mut()));
     t.clear();
-    t.resize((1 << knob("NZ_FHB", HASH_BITS as usize)) * W, 0);
+    t.resize((1 << knob("NZ_FHB", e.hb as usize)) * W, 0);
     tl.clear();
     tl.resize(1 << lbits.max(1), 0);
     let mut f = Finder::<W> {
         t,
-        bits: knob("NZ_FHB", HASH_BITS as usize) as u32,
+        bits: knob("NZ_FHB", e.hb as usize) as u32,
         tl,
         lbits: lbits.max(1),
         // positions take the bits a block needs, check bits the rest
@@ -643,10 +649,10 @@ fn parse_w<const W: usize>(s: &[u8]) -> Parsed {
         },
     };
     let lazy = knob("NZ_FLAZY", 2) != 0;
-    let skip = knob("NZ_FSKIP", 10) as u32;
+    let skip = knob("NZ_FSKIP", e.skip as usize) as u32;
     let ins = knob("NZ_FINS", 0);
     let lazy2 = knob("NZ_FLAZY", 2) >= 2;
-    let l2max = knob("NZ_FL2", 16);
+    let l2max = knob("NZ_FL2", e.l2);
     let mut anchor = 0;
     let mut reps = [1usize; REPS];
     let mut i = 1;
@@ -921,7 +927,12 @@ pub fn compress_sparse(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn compress(s: &[u8]) -> Vec<u8> {
-    code(parse(s), false)
+    code(parse(s, false), false)
+}
+
+/// `compress`, with the slower, stronger match finder.
+pub fn compress_strong(s: &[u8]) -> Vec<u8> {
+    code(parse(s, true), false)
 }
 
 /// Codes a parse; `packed`: the literals stay raw (known to be random).
@@ -978,7 +989,7 @@ fn code(p: Parsed, packed: bool) -> Vec<u8> {
     };
     let ll = if raw { vec![vec![0u8; LIT_SYMS]; LIT_CTX] } else { ll };
     // sequences: adaptive (see seqc.rs)
-    let mut w = crate::seqc::Enc::new(seqs.len() * 4 + 64);
+    let mut w = crate::seqc::Enc::new(seqs.len());
     let mut pos = 0;
     for q in &seqs {
         let kind = (q.dist as usize).min(REPS);

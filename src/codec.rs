@@ -37,6 +37,22 @@ fn log2_fixed(x: u64) -> u64 {
     e * 1024 + frac
 }
 
+/// Little-endian reads for hot loops (LZ parsing, LZ4), where the caller keeps the bytes
+/// inside `s`: positions with 4 (8) bytes after them. Checked only in debug builds.
+#[inline(always)]
+pub fn rd32(s: &[u8], i: usize) -> u32 {
+    debug_assert!(i + 4 <= s.len());
+    // safety: the caller keeps i + 4 <= s.len()
+    unsafe { (s.as_ptr().add(i) as *const u32).read_unaligned() }.to_le()
+}
+
+#[inline(always)]
+pub fn rd64(s: &[u8], i: usize) -> u64 {
+    debug_assert!(i + 8 <= s.len());
+    // safety: the caller keeps i + 8 <= s.len()
+    unsafe { (s.as_ptr().add(i) as *const u64).read_unaligned() }.to_le()
+}
+
 // ---------------------------------------------------------------- CRC-32 (slicing by 8)
 
 static CRC: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();

@@ -596,20 +596,7 @@ fn lz4_match(out: &mut [u8], o: &mut usize, off: usize, ml: usize) -> bool {
     true
 }
 
-/// Reads for the coder's hot loop, where the caller keeps the bytes inside `s`.
-#[inline(always)]
-fn rd32(s: &[u8], i: usize) -> u32 {
-    debug_assert!(i + 4 <= s.len());
-    // safety: the caller keeps i + 4 <= s.len()
-    unsafe { (s.as_ptr().add(i) as *const u32).read_unaligned() }.to_le()
-}
-
-#[inline(always)]
-fn rd64(s: &[u8], i: usize) -> u64 {
-    debug_assert!(i + 8 <= s.len());
-    // safety: the caller keeps i + 8 <= s.len()
-    unsafe { (s.as_ptr().add(i) as *const u64).read_unaligned() }.to_le()
-}
+use crate::codec::{rd32, rd64};
 
 /// Equal bytes at `a` and `b` (b < a), counting while `a` stays below `lim`.
 #[inline(always)]

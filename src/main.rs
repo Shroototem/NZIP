@@ -168,10 +168,6 @@ fn parse() -> Result<Args, String> {
     Ok(a)
 }
 
-fn mb(b: u64) -> f64 {
-    b as f64 / 1e6
-}
-
 fn check_len(n: u64, total: u64) -> io::Result<()> {
     if n != total {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("size mismatch: {n} != {total}")));
@@ -203,12 +199,12 @@ fn run(a: Args) -> io::Result<()> {
                 let bar = progress::start("archiving", total, a.progress);
                 let plan = archive::Plan::default();
                 let (st, (dups, rep, more)) = std::thread::scope(|sc| {
-                    let planner = std::thread::Builder::new().name("nz-plan".into()).spawn_scoped(sc, || archive::plan_folder(entries, opts.threads, &plan));
+                    let planner = crate::par::spawn_in(sc, "nz-plan", || archive::plan_folder(entries, opts.threads, &plan));
                     let st = container::compress(&plan, FLAG_DIR, &mut out, &opts);
                     if st.is_err() {
                         plan.stop();
                     }
-                    (st, planner.expect("spawn").join().unwrap_or((0, 0, 0)))
+                    (st, planner.join().unwrap_or((0, 0, 0)))
                 });
                 let st = st?;
                 drop(bar);
@@ -231,19 +227,20 @@ fn run(a: Args) -> io::Result<()> {
             };
             out.into_inner().map_err(|e| e.into_error())?.into_inner().sync_all()?;
             guard.commit()?;
-            let dt = t0.elapsed().as_secs_f64();
+            let us = t0.elapsed().as_micros();
             // real input size: duplicate files count although they are stored once
             let in_bytes = st.in_bytes + dup_bytes - grown;
+            let (i, o) = (in_bytes as u128, st.out_bytes as u128);
             eprintln!(
-                "{} -> {}: {} -> {} bytes ({:.3}%, {:.4} bpb) in {:.2}s, {:.2} MB/s [{} blocks (largest {} MB), {} threads]",
+                "{} -> {}: {} -> {} bytes ({}%, {} bpb) in {}s, {} MB/s [{} blocks (largest {} MB), {} threads]",
                 input.display(),
                 out_path.display(),
                 in_bytes,
                 st.out_bytes,
-                st.out_bytes as f64 * 100.0 / in_bytes.max(1) as f64,
-                st.out_bytes as f64 * 8.0 / in_bytes.max(1) as f64,
-                dt,
-                mb(in_bytes) / dt,
+                sys::fixed(o * 100, i, 3),
+                sys::fixed(o * 8, i, 4),
+                sys::fixed(us, 1_000_000, 2),
+                sys::fixed(i, us, 2),
                 st.blocks,
                 st.largest.div_ceil(1 << 20),
                 opts.threads
@@ -260,7 +257,7 @@ fn run(a: Args) -> io::Result<()> {
             let bar = progress::start(if test { "testing" } else { "extracting" }, h.total, a.progress);
             // extra: bytes of duplicate files, copied rather than decoded
             let (n, extra) = if test {
-                (container::decompress(&r, at, &h, io::sink(), a.threads)?, 0)
+                (container::decompress(&r, at, &h, &mut io::sink(), a.threads)?, 0)
             } else {
                 let out_path = a.output.clone().unwrap_or_else(|| outfile::unpack_name(&input));
                 if h.flags & FLAG_DIR != 0 {
@@ -288,9 +285,9 @@ fn run(a: Args) -> io::Result<()> {
             if n != h.total {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("size mismatch: {n} != {}", h.total)));
             }
-            let dt = t0.elapsed().as_secs_f64();
+            let us = t0.elapsed().as_micros();
             let all = (n as i64 + extra) as u64;
-            eprintln!("{}: {} bytes OK in {:.2}s, {:.2} MB/s", input.display(), all, dt, mb(all) / dt);
+            eprintln!("{}: {} bytes OK in {}s, {} MB/s", input.display(), all, sys::fixed(us, 1_000_000, 2), sys::fixed(all as u128, us, 2));
         }
         #[cfg(feature = "tune")]
         "bench" => {
@@ -299,23 +296,23 @@ fn run(a: Args) -> io::Result<()> {
             let t0 = Instant::now();
             let mut comp = Vec::new();
             let st = container::compress(&data, 0, io::Cursor::new(&mut comp), &opts)?;
-            let tc = t0.elapsed().as_secs_f64();
+            let tc = t0.elapsed().as_micros();
             let t1 = Instant::now();
             let (h, at) = container::open(&comp)?;
             let mut back = Vec::with_capacity(data.len());
             container::decompress(&comp, at, &h, &mut back, a.threads)?;
-            let td = t1.elapsed().as_secs_f64();
+            let td = t1.elapsed().as_micros();
             let ok = back == data;
             println!(
-                "{}: {} -> {} ({:.4} bpb) | c {:.2}s {:.2} MB/s | d {:.2}s {:.2} MB/s | blocks {} threads {} | {}",
+                "{}: {} -> {} ({} bpb) | c {}s {} MB/s | d {}s {} MB/s | blocks {} threads {} | {}",
                 input.display(),
                 data.len(),
                 comp.len(),
-                comp.len() as f64 * 8.0 / data.len().max(1) as f64,
-                tc,
-                mb(data.len() as u64) / tc,
-                td,
-                mb(data.len() as u64) / td,
+                sys::fixed(comp.len() as u128 * 8, data.len() as u128, 4),
+                sys::fixed(tc, 1_000_000, 2),
+                sys::fixed(data.len() as u128, tc, 2),
+                sys::fixed(td, 1_000_000, 2),
+                sys::fixed(data.len() as u128, td, 2),
                 st.blocks,
                 opts.threads,
                 if ok { "OK" } else { "MISMATCH" }
@@ -326,7 +323,8 @@ fn run(a: Args) -> io::Result<()> {
         }
         "info" => {
             println!("logical CPUs : {}", sys::cpus());
-            println!("RAM          : {:.1} GB total, {:.1} GB free, budget {:.1} GB", sys::total_ram() as f64 / 1e9, sys::free_ram() as f64 / 1e9, sys::mem_budget() as f64 / 1e9);
+            let gb = |b: u64| sys::fixed(b as u128, 1_000_000_000, 1);
+            println!("RAM          : {} GB total, {} GB free, budget {} GB", gb(sys::total_ram()), gb(sys::free_ram()), gb(sys::mem_budget()));
             println!("CRC-32       : {}", if codec::has_clmul() { "carry-less multiply (fast)" } else { "table (portable)" });
         }
         _ => {

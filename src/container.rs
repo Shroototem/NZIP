@@ -18,7 +18,7 @@ use crate::par;
 use std::io::{self, Read, Seek, Write};
 
 pub const MAGIC: &[u8; 4] = b"NZIP";
-pub const VERSION: u8 = 18;
+pub const VERSION: u8 = 19;
 pub const FLAG_DIR: u8 = 1;
 
 const KIND_END: u8 = 0;
@@ -97,7 +97,43 @@ fn stored(data: &[u8], crc: u32, note: &'static str) -> Packed {
     Packed { kind: KIND_STORED, raw_len: data.len(), crc, data: data.to_vec(), note }
 }
 
-fn pack_block(data: &[u8], threads: usize) -> Packed {
+/// CPU use (percent of the threads) under which blocks get the strong match finder.
+const LOAD_PCT: u64 = 15;
+/// How long the disk must have left to read for a block to be strong: a few times a
+/// strong block's time.
+const DISK_LEFT_US: u64 = 300_000;
+
+/// The process's CPU use over the last stretch of wall time (about WINDOW_US).
+struct Load {
+    cap: u64,
+    max_pct: u64,
+    /// (wall, cpu) µs at the window's start, and the use measured over the last window
+    at: Option<(std::time::Instant, u64)>,
+    pct: u64,
+}
+
+const WINDOW_US: u64 = 100_000;
+
+impl Load {
+    fn new(threads: usize, max_pct: u64) -> Load {
+        Load { cap: threads as u64, max_pct, at: crate::sys::cpu_time_us().map(|c| (std::time::Instant::now(), c)), pct: 100 }
+    }
+
+    /// Whether the use is under the share (false while unknown: the first window).
+    fn low(&mut self) -> bool {
+        let Some((t0, c0)) = self.at else { return false };
+        let w = t0.elapsed().as_micros() as u64;
+        if w >= WINDOW_US {
+            let Some(c) = crate::sys::cpu_time_us() else { return false };
+            self.pct = c.saturating_sub(c0) * 100 / (w * self.cap).max(1);
+            self.at = Some((std::time::Instant::now(), c));
+        }
+        self.pct < self.max_pct
+    }
+}
+
+/// `strong`: with the slower match finder (cores are idle otherwise).
+fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
     let crc = crate::codec::crc32_par(data, threads);
     if data.is_empty() {
         return stored(data, crc, "");
@@ -111,11 +147,11 @@ fn pack_block(data: &[u8], threads: usize) -> Packed {
         }
         return stored(data, crc, "incompressible");
     }
-    let out = crate::lz::compress(data);
+    let out = if strong { crate::lz::compress_strong(data) } else { crate::lz::compress(data) };
     if out.len() >= data.len() {
         return stored(data, crc, "expanded");
     }
-    Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: out, note: "lz" }
+    Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: out, note: if strong { "lz strong" } else { "lz" } }
 }
 
 pub struct Stats {
@@ -138,6 +174,11 @@ pub trait Source: Sync {
     /// Block cuts strictly between `from` and `to`: (offset, CUT_*). Complete for any range
     /// that `wait` has covered.
     fn cuts(&self, from: u64, to: u64) -> Vec<(u64, u8)>;
+    /// Whether the disk will still be reading for `us` microseconds or more (at its rate
+    /// so far); false where unknown.
+    fn reading_for(&self, _us: u64) -> bool {
+        false
+    }
     /// Side records from the `from`-th on, as far as known: (stream offset, bytes). Each
     /// goes into the archive before the block holding that offset (a folder round's
     /// manifest, before the round's bytes). Known for any offset that `wait` has covered.
@@ -253,10 +294,10 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
     let ahead = ((spare / bs as u64) as usize).clamp(workers, 4 * workers);
     // blocks are written on a thread of their own: writing hundreds of MB is serial work
     // that would otherwise hold up handing out the next blocks
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Packed)>(ahead);
+    let (tx, rx) = par::channel::<(u64, Packed)>(ahead);
     let stm = &mut st;
     std::thread::scope(|sc| {
-        let writer = std::thread::Builder::new().name("nz-write".into()).spawn_scoped(sc, move || -> io::Result<()> {
+        let writer = par::spawn_in(sc, "nz-write", move || -> io::Result<()> {
             let put = |out: &mut W, p: &Packed| -> io::Result<u64> {
                 let mut h = Vec::with_capacity(24);
                 h.push(p.kind);
@@ -309,6 +350,11 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
             out.seek(io::SeekFrom::End(0))?;
             out.flush()
         });
+        // whether the cores are mostly idle (see `Load`). Dev override NZ_STRONG: 0 never,
+        // 2 always
+        let max_pct = crate::sys::dev_num("NZ_IDLE", LOAD_PCT);
+        let load = std::sync::Mutex::new(Load::new(threads, max_pct));
+        let strong_mode = crate::sys::dev_num("NZ_STRONG", 1u32);
         let r = par::pipeline(
             workers,
             ahead,
@@ -337,13 +383,26 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                 let at = pos;
                 pos += want as u64;
                 nblock += 1;
-                Ok(Some((at, want)))
+                // strong blocks only while the disk has a while left to read: a strong block
+                // still running when the reading ends would end the run late
+                let tail = !input.reading_for(DISK_LEFT_US);
+                Ok(Some((at, want, tail)))
             },
-            |(at, want): (u64, usize)| -> io::Result<(u64, Packed)> {
+            |(at, want, tail): (u64, usize, bool)| -> io::Result<(u64, Packed)> {
+                // cores idle meanwhile (blocks wait on the disk): this block gets the strong
+                // match finder. Idle is measured as the process's CPU time over the last
+                // stretch of wall time (cores in use come and go in bursts, as each planned
+                // round hands out its blocks at once): strong while under a share of the
+                // cores. Strong blocks raise the share, so it settles near that share.
+                let strong = match strong_mode {
+                    0 => false,
+                    2 => true,
+                    _ => !tail && load.lock().unwrap().low(),
+                };
                 // one read buffer per thread, reused: a fresh one is faulted in page by page
                 thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
                 if let Some(b) = input.slice(at, want) {
-                    let p = pack_block(&b, threads);
+                    let p = pack_block(&b, threads, strong);
                     crate::progress::block(want as u64, p.data.len() as u64);
                     return Ok((at, p));
                 }
@@ -351,7 +410,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                     let mut b = buf.borrow_mut();
                     b.resize(want, 0);
                     input.read_at(at, &mut b)?;
-                    let p = pack_block(&b, threads);
+                    let p = pack_block(&b, threads, strong);
                     crate::progress::block(want as u64, p.data.len() as u64);
                     // big blocks (-b): give the memory back between blocks
                     if b.capacity() > 64 << 20 {
@@ -363,7 +422,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
             |p: io::Result<(u64, Packed)>| tx.send(p?).map_err(|_| io::Error::other("writer stopped")),
         );
         drop(tx);
-        let w = writer.expect("spawn").join().unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
+        let w = writer.join().unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
         // a writer error explains a "writer stopped" from the pipeline
         w.and(r)
     })?;
@@ -474,7 +533,7 @@ fn unpack_block(b: &Raw<'_>, threads: usize) -> io::Result<Vec<u8>> {
 
 /// Decompress the blocks from offset `at` of `input` into `out`. Returns bytes written.
 /// The calling thread only walks the block headers; workers read and decode the payloads.
-pub fn decompress<W: Sink>(input: &dyn At, mut at: u64, h: &Header, mut out: W, threads: usize) -> io::Result<u64> {
+pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, threads: usize) -> io::Result<u64> {
     let bs = h.block_size as usize;
     let threads = threads.max(1);
     // one block per thread, as the memory left beside the sink allows

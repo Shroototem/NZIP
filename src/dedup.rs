@@ -18,7 +18,7 @@ const AVG_BITS_DEFAULT: u32 = 8;
 /// log2 of the average chunk size (dev override: NZ_CDC).
 fn avg_bits() -> u32 {
     static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *B.get_or_init(|| crate::sys::dev_var("NZ_CDC").and_then(|v| v.parse().ok()).unwrap_or(AVG_BITS_DEFAULT))
+    *B.get_or_init(|| crate::sys::dev_num("NZ_CDC", AVG_BITS_DEFAULT))
 }
 /// Smaller files are left whole.
 pub const MIN_FILE: u64 = 16 << 10;
@@ -434,7 +434,7 @@ impl Dedup {
         let tm = crate::sys::dev_flag("NZ_DDT");
         let lapt = |w: &str| {
             if tm {
-                eprintln!("    {w} {:.3}", t0.elapsed().as_secs_f64());
+                eprintln!("    {w} {}", crate::sys::fixed(t0.elapsed().as_micros(), 1_000_000, 3));
             }
         };
         lapt("chunked");
@@ -557,8 +557,9 @@ impl Dedup {
         }
         // compared in source order: a group reads each source (an unpacked bundle's block)
         // once, not once per copy
-        let mut order: Vec<u32> = (0..items.len() as u32).collect();
-        order.sort_unstable_by_key(|&k| (items[k as usize].2, items[k as usize].3));
+        let mut keyed: Vec<(u128, u64)> = items.iter().enumerate().map(|(k, it)| (((it.2 as u128) << 64) | it.3 as u128, k as u64)).collect();
+        crate::sys::sort_keyed(&mut keyed);
+        let order: Vec<u32> = keyed.iter().map(|k| k.1 as u32).collect();
         let mut groups: Vec<&[u32]> = Vec::new();
         let (mut g0, mut bytes) = (0usize, 0u64);
         for (k, &it) in order.iter().enumerate() {
@@ -632,7 +633,7 @@ impl Dedup {
             })
             .collect();
         if tm {
-            eprintln!("  dedup: confirmed at {:.3}s", t0.elapsed().as_secs_f64());
+            eprintln!("  dedup: confirmed at {}s", crate::sys::fixed(t0.elapsed().as_micros(), 1_000_000, 3));
         }
         if tm {
             eprintln!("  dedup: {} files {} MB so far", self.files.len(), self.total >> 20);

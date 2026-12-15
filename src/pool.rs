@@ -4,25 +4,51 @@
 
 use std::sync::{Arc, Mutex};
 
-/// Buffers smaller than this are not worth keeping.
-const MIN: usize = 64 << 10;
-/// Most buffers kept.
-const MAX: usize = 256;
+/// Spare buffers for reuse: fresh memory is zeroed and mapped page by page by the kernel.
+pub struct Pool {
+    free: Mutex<Vec<Vec<u8>>>,
+    /// most kept, and the smallest worth keeping
+    keep: usize,
+    min: usize,
+}
 
-static FREE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+impl Pool {
+    pub const fn new(keep: usize, min: usize) -> Pool {
+        Pool { free: Mutex::new(Vec::new()), keep, min }
+    }
+
+    /// The smallest kept buffer with room for `cap` bytes (its old bytes still in it).
+    pub fn take_fit(&self, cap: usize) -> Option<Vec<u8>> {
+        if cap < self.min {
+            return None;
+        }
+        let mut f = self.free.lock().unwrap();
+        let best = f.iter().enumerate().filter(|(_, v)| v.capacity() >= cap).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
+        best.map(|i| f.swap_remove(i))
+    }
+
+    pub fn give(&self, v: Vec<u8>) {
+        if v.capacity() >= self.min {
+            let mut f = self.free.lock().unwrap();
+            if f.len() < self.keep {
+                f.push(v);
+            }
+        }
+    }
+}
+
+/// Decode buffers: up to 256, of 64 KB or more.
+static FREE: Pool = Pool::new(256, 64 << 10);
 
 /// An empty buffer with room for at least `cap` bytes (the smallest kept one that fits).
 pub fn take(cap: usize) -> Vec<u8> {
-    if cap >= MIN {
-        let mut f = FREE.lock().unwrap();
-        let best = f.iter().enumerate().filter(|(_, v)| v.capacity() >= cap).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
-        if let Some(i) = best {
-            let mut v = f.swap_remove(i);
+    match FREE.take_fit(cap) {
+        Some(mut v) => {
             v.clear();
-            return v;
+            v
         }
+        None => Vec::with_capacity(cap),
     }
-    Vec::with_capacity(cap)
 }
 
 /// A zero-filled buffer of `len` bytes.
@@ -34,12 +60,7 @@ pub fn zeroed(len: usize) -> Vec<u8> {
 
 /// Hands a buffer back for reuse.
 pub fn give(v: Vec<u8>) {
-    if v.capacity() >= MIN {
-        let mut f = FREE.lock().unwrap();
-        if f.len() < MAX {
-            f.push(v);
-        }
-    }
+    FREE.give(v);
 }
 
 /// A shared decoded buffer that goes back to the pool when its last user drops it.

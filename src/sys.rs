@@ -2,6 +2,24 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// `num / den` with `dec` decimals, rounded, for display (integer math: printing floats
+/// would bring in std's float formatting).
+pub fn fixed(num: u128, den: u128, dec: u32) -> String {
+    let p = 10u128.pow(dec);
+    let den = den.max(1);
+    let v = (num * p * 2 + den) / (2 * den);
+    if dec == 0 {
+        return v.to_string();
+    }
+    format!("{}.{:0w$}", v / p, v % p, w = dec as usize)
+}
+
+/// Sorts (key, value) pairs by key, then value. Every sort in the program goes through
+/// this one type: each other element type would compile the whole sort again.
+pub fn sort_keyed(v: &mut [(u128, u64)]) {
+    v.sort_unstable();
+}
+
 /// Developer switch from the environment (tuning, tracing, forcing a code path). Only
 /// builds with `--features tune` read them: a release binary behaves the same whatever
 /// the environment holds.
@@ -21,8 +39,51 @@ pub fn dev_flag(name: &str) -> bool {
     dev_var(name).is_some()
 }
 
+/// A numeric developer switch (see `dev_var`), else `def`.
+pub fn dev_num<T: std::str::FromStr>(name: &str, def: T) -> T {
+    dev_var(name).and_then(|v| v.parse().ok()).unwrap_or(def)
+}
+
 pub fn cpus() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// CPU time this process has used, in microseconds (all threads, user and kernel);
+/// None where unknown.
+pub fn cpu_time_us() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+        }
+        let mut t = Timespec { sec: 0, nsec: 0 };
+        // CLOCK_PROCESS_CPUTIME_ID: 2 on Linux; elsewhere a wrong id fails (None)
+        if !cfg!(target_os = "linux") || unsafe { clock_gettime(2, &mut t) } != 0 {
+            return None;
+        }
+        Some(t.sec as u64 * 1_000_000 + t.nsec as u64 / 1000)
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessTimes(p: *mut core::ffi::c_void, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+        // FILETIME counts are 100 ns
+        if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+            return None;
+        }
+        Some((k + u) / 10)
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
 }
 
 /// Asks Windows not to power-throttle this process: Windows 11 otherwise may run a
@@ -508,3 +569,4 @@ pub fn term_width() -> Option<usize> {
     #[cfg(not(any(unix, windows)))]
     None
 }
+
