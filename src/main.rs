@@ -199,7 +199,8 @@ fn run(a: Args) -> io::Result<()> {
                 // the plan grows round by round beside the compressor: packing starts as
                 // soon as the first files are read
                 let total: u64 = entries.iter().map(|e| e.size).sum();
-                let bar = progress::start("archiving", total, a.progress);
+                let job = progress::Job::samples(entries.iter().map(|e| (e.path.as_path(), e.size)), total, a.progress);
+                let bar = progress::start("archiving", total, job, a.progress);
                 let plan = archive::Plan::default();
                 let mode = sys::mode(&std::fs::metadata(&input)?);
                 let (st, (dups, rep, more)) = std::thread::scope(|sc| {
@@ -225,7 +226,8 @@ fn run(a: Args) -> io::Result<()> {
                 let f = File::open(&input)?;
                 let m = f.metadata()?;
                 let total = m.len();
-                let bar = progress::start("archiving", total, a.progress);
+                let job = progress::Job::samples(std::iter::once((input.as_path(), total)), total, a.progress);
+                let bar = progress::start("archiving", total, job, a.progress);
                 let st = container::compress(&container::FileSource(f, total), 0, sys::mode(&m), &mut out, &opts)?;
                 drop(bar);
                 st
@@ -259,7 +261,7 @@ fn run(a: Args) -> io::Result<()> {
             let len = f.metadata()?.len();
             let r = container::AtFile(f, len);
             let (h, at) = container::open(&r)?;
-            let bar = progress::start(if test { "testing" } else { "extracting" }, h.total, a.progress);
+            let bar = progress::start(if test { "testing" } else { "extracting" }, h.total, progress::Job::Unpack(len), a.progress);
             // extra: bytes of duplicate files, copied rather than decoded
             let (n, extra) = if test {
                 (container::decompress(&r, at, &h, &mut io::sink(), a.threads)?, 0)

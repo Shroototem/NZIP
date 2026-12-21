@@ -1059,6 +1059,7 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: c
                 {
                     let mut st = plan.st.lock().unwrap();
                     st.file_read = read + len;
+                    crate::progress::read(len);
                     st.read_all |= off + len >= e.size && i + 1 >= entries.len();
                 }
                 past(read + len, missed);
@@ -1119,6 +1120,7 @@ fn load_rounds(entries: &[Entry], threads: usize, plan: &Plan, ra: &Ahead, tx: c
                     {
                         let mut st = plan.st.lock().unwrap();
                         st.file_read = read + bytes;
+                        crate::progress::read(bytes);
                         st.read_all |= b >= entries.len();
                     }
                     past(read + bytes, missed);

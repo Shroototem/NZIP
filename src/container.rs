@@ -110,7 +110,7 @@ fn stored(data: &[u8], crc: u32, note: &'static str) -> Packed {
 }
 
 /// CPU use (percent of the threads) under which blocks get the strong match finder.
-const LOAD_PCT: u64 = 15;
+const LOAD_PCT: u64 = 50;
 /// How long the disk must have left to read for a block to be strong: a few times a
 /// strong block's time.
 const DISK_LEFT_US: u64 = 300_000;
@@ -124,7 +124,8 @@ struct Load {
     pct: u64,
 }
 
-const WINDOW_US: u64 = 100_000;
+/// Long enough to average over the bursts in which planned rounds hand out their blocks.
+const WINDOW_US: u64 = 1_000_000;
 
 impl Load {
     fn new(threads: usize, max_pct: u64) -> Load {
