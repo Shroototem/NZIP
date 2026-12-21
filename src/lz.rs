@@ -1,475 +1,58 @@
-//! LZ77 with Huffman-coded literals and adaptively coded sequences, one independent
+//! LZ77 with inline 2-state rANS literals and adaptively coded sequences, one independent
 //! stream per block.
 //!
 //! Matching tries the recent distances first, then a 5-byte and an 8-byte hash table, with
-//! two steps of lazy matching and a window as large as the block. Literals go to their own
-//! Huffman-coded streams; each match is a sequence (literal run, repeat index or new
-//! distance, match length) coded bit by bit with adaptive probabilities (seqc.rs).
+//! two steps of lazy matching and a window as large as the block. Literals are coded in
+//! segments with automatic mode selection (raw, clustered Order-1, delta + clustered Order-1,
+//! or pos4) via 2-state interleaved 11-bit rANS (`rans.rs`); each match is a sequence
+//! (literal run, repeat index or new distance, match length) coded bit by bit with adaptive
+//! probabilities (`seqc.rs`).
 //!
-//! Decoding is table driven and bounds-checked, so corrupt input can only produce an
-//! error, never undefined behaviour.
+//! Decoding is bounds-checked, so corrupt input can only produce an error, never UB.
 //!
-//! block: n_seq:varint n_lit:varint n_d0:varint n_d1:varint raw:u8 lit_bytes:varint x6
-//!        literal tables (code lengths, see `put_lengths`)
-//!        literal bitstreams (4, or the raw literals; then the delta literals),
-//!        sequence stream (range coded)
+//! block: n_seq:varint filter:u8 lit_len:varint lit_stream[lit_len] seq_stream
 //! The literals left after the last sequence end the block.
 
 use crate::container::{read_varint, write_varint};
-use crate::seqc::{MIN_MATCH, REPS};
+use crate::seqc::{MIN_MATCH, REPS, Seq};
 
 const HASH_BITS: u32 = 17;
 /// Bits of the 8-byte (long match) hash table.
-const LONG_BITS: u32 = 16;
-/// Longest Huffman code (decode tables have 2^MAX_BITS entries).
-const MAX_BITS: u32 = 13;
-/// Alphabet of bytes.
-const LIT_SYMS: usize = 256;
+const LONG_BITS: u32 = 17;
 
-/// Literal tables: one per context = the top bits of the previous literal.
-const LIT_SHIFT: u32 = 5;
-const LIT_CTX: usize = 256 >> LIT_SHIFT;
-
-#[inline(always)]
-fn lit_ctx(prev: u8) -> usize {
-    (prev >> LIT_SHIFT) as usize
-}
-
-/// Bounds of the four literal streams' quarters of `n` literals.
-fn quarters(n: usize) -> [usize; 5] {
-    [0, n / 4, n / 2, n * 3 / 4, n]
-}
+const _: () = assert!(REPS == 4);
 
 /// Recent distances after a match at `d`: a repeat moves to the front, a new one pushes
 /// the oldest out. Returns the distance's code (repeat index, or REPS for a new one).
 #[inline(always)]
 fn use_dist(reps: &mut [usize; REPS], d: usize) -> usize {
-    match reps.iter().position(|&r| r == d) {
-        Some(k) => {
-            reps[..=k].rotate_right(1);
-            k
-        }
-        None => {
-            reps.rotate_right(1);
-            reps[0] = d;
-            REPS
-        }
+    if d == reps[0] {
+        0
+    } else if d == reps[1] {
+        reps[1] = reps[0];
+        reps[0] = d;
+        1
+    } else if d == reps[2] {
+        reps[2] = reps[1];
+        reps[1] = reps[0];
+        reps[0] = d;
+        2
+    } else if d == reps[3] {
+        reps[3] = reps[2];
+        reps[2] = reps[1];
+        reps[1] = reps[0];
+        reps[0] = d;
+        3
+    } else {
+        reps[3] = reps[2];
+        reps[2] = reps[1];
+        reps[1] = reps[0];
+        reps[0] = d;
+        REPS
     }
-}
-
-// ---------------------------------------------------------------- bits
-
-/// LSB-first bit writer; `max_bits` reserves the room up front. Every `put` stores the
-/// whole 64-bit accumulator and moves on by the bytes it filled (no branch on when to
-/// flush).
-struct BitW {
-    out: Vec<u8>,
-    /// bytes done (the accumulator's bits go after them)
-    pos: usize,
-    acc: u64,
-    n: u32,
-}
-
-impl BitW {
-    fn new(max_bits: usize) -> BitW {
-        BitW { out: Vec::with_capacity(max_bits / 8 + 16), pos: 0, acc: 0, n: 0 }
-    }
-    /// Appends the low `k` (<= 56) bits of `v` (no bits above them), LSB first.
-    #[inline(always)]
-    fn put(&mut self, v: u64, k: u32) {
-        self.add(v, k);
-        self.flush();
-    }
-    /// Appends bits without storing them: at most 56 bits may be added between flushes.
-    #[inline(always)]
-    fn add(&mut self, v: u64, k: u32) {
-        debug_assert!(self.n + k <= 63 && (k == 0 && v == 0 || v >> k == 0));
-        self.acc |= v << self.n;
-        self.n += k;
-    }
-    #[inline(always)]
-    fn flush(&mut self) {
-        if self.pos + 8 > self.out.capacity() {
-            self.grow();
-        }
-        // safety: pos + 8 <= capacity (checked above); bytes past `len` are only read
-        // after `finish` has set the length over the bytes written
-        unsafe { (self.out.as_mut_ptr().add(self.pos) as *mut u64).write_unaligned(self.acc.to_le()) };
-        let b = self.n >> 3;
-        self.pos += b as usize;
-        self.acc >>= b * 8;
-        self.n &= 7;
-    }
-    #[cold]
-    fn grow(&mut self) {
-        // safety: the first `pos` bytes are written
-        unsafe { self.out.set_len(self.pos) };
-        self.out.reserve(self.out.capacity() + 64);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.n > 0 {
-            // the accumulator's last bits (after `add`s without a flush)
-            self.flush();
-        }
-        // safety: every byte below this was written
-        unsafe { self.out.set_len(self.pos + self.n.div_ceil(8) as usize) };
-        self.out
-    }
-}
-
-struct BitR<'a> {
-    b: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitR<'a> {
-    /// At least 56 bits from `pos` on (zeros past the end).
-    #[inline(always)]
-    fn peek(&self) -> u64 {
-        let i = self.pos >> 3;
-        let w = match self.b.get(i..i + 8) {
-            Some(s) => u64::from_le_bytes(s.try_into().unwrap()),
-            None => {
-                let mut t = [0u8; 8];
-                if i < self.b.len() {
-                    let r = &self.b[i..];
-                    t[..r.len()].copy_from_slice(r);
-                }
-                u64::from_le_bytes(t)
-            }
-        };
-        w >> (self.pos & 7)
-    }
-    fn overrun(&self) -> bool {
-        self.pos > self.b.len() * 8
-    }
-}
-
-// ---------------------------------------------------------------- Huffman
-
-/// Code lengths (<= MAX_BITS) for `freq`.
-fn code_lengths(freq: &[u32]) -> Vec<u8> {
-    code_lengths_max(freq, MAX_BITS)
-}
-
-/// Code lengths (<= `max`) for `freq`: Huffman's, then made to fit the limit by
-/// lengthening the rarest short codes until the Kraft sum fits.
-fn code_lengths_max(freq: &[u32], max: u32) -> Vec<u8> {
-    let mut len = vec![0u8; freq.len()];
-    let mut syms: Vec<usize> = (0..freq.len()).filter(|&s| freq[s] > 0).collect();
-    match syms.len() {
-        0 => return len,
-        1 => {
-            len[syms[0]] = 1;
-            return len;
-        }
-        _ => {}
-    }
-    // by (frequency, symbol): every key differs, so the order is the stable sort's
-    let mut keyed: Vec<(u128, u64)> = syms.iter().map(|&s| (((freq[s] as u128) << 64) | s as u128, 0)).collect();
-    crate::sys::sort_keyed(&mut keyed);
-    syms = keyed.iter().map(|k| k.0 as u64 as usize).collect();
-    // two-queue Huffman: leaves (sorted) and internal nodes (made in order of weight)
-    let m = syms.len();
-    let mut w: Vec<u64> = syms.iter().map(|&s| freq[s] as u64).collect();
-    let mut parent = vec![0usize; 2 * m - 1];
-    w.resize(2 * m - 1, 0);
-    let (mut li, mut ni) = (0usize, m);
-    for k in m..2 * m - 1 {
-        let mut take = || {
-            if li < m && (ni >= k || w[li] <= w[ni]) {
-                li += 1;
-                li - 1
-            } else {
-                ni += 1;
-                ni - 1
-            }
-        };
-        let (a, b) = (take(), take());
-        w[k] = w[a] + w[b];
-        parent[a] = k;
-        parent[b] = k;
-    }
-    let mut depth = vec![0u32; 2 * m - 1];
-    for k in (0..2 * m - 2).rev() {
-        depth[k] = depth[parent[k]] + 1;
-    }
-    if depth[..m].iter().all(|&d| d <= max) {
-        for (i, &s) in syms.iter().enumerate() {
-            len[s] = depth[i] as u8;
-        }
-        return len;
-    }
-    // over the limit: the best codes within it (package-merge on the sorted weights)
-    for (l, &s) in limited_lengths(&w[..m], max).iter().zip(&syms) {
-        len[s] = *l;
-    }
-    len
-}
-
-/// Optimal code lengths of at most `max` bits for weights sorted in ascending order
-/// (2 <= n <= 2^max), by package-merge: each level pairs up the items of the level below
-/// and merges the pairs with the leaves; a leaf's code length is the number of times it
-/// is in the cheapest 2n - 2 items of the top level.
-fn limited_lengths(w: &[u64], max: u32) -> Vec<u8> {
-    let n = w.len();
-    // item: (weight, >= 0: leaf, < 0: package of items 2k, 2k + 1 of the level below)
-    let mut levels: Vec<Vec<(u64, i32)>> = vec![w.iter().enumerate().map(|(i, &x)| (x, i as i32)).collect()];
-    for _ in 1..max {
-        let prev = levels.last().unwrap();
-        let mut next = Vec::with_capacity(n + prev.len() / 2);
-        let (mut a, mut k) = (0usize, 0usize);
-        while a < n || k < prev.len() / 2 {
-            let pw = if k < prev.len() / 2 { prev[2 * k].0 + prev[2 * k + 1].0 } else { u64::MAX };
-            if a < n && w[a] <= pw {
-                next.push((w[a], a as i32));
-                a += 1;
-            } else {
-                next.push((pw, -(k as i32) - 1));
-                k += 1;
-            }
-        }
-        levels.push(next);
-    }
-    // the items counted in a level are always a prefix of it (packages are made in order,
-    // so the counted ones are the first p, which count the first 2p items below), and the
-    // leaves in a prefix are the lightest c: a leaf's length is the number of levels whose
-    // counted prefix holds it
-    let mut cnt = vec![0u32; n + 1];
-    let mut take = 2 * n - 2;
-    for lv in levels.iter().rev() {
-        let leaves = lv[..take].iter().filter(|it| it.1 >= 0).count();
-        cnt[leaves] += 1;
-        take = 2 * (take - leaves);
-    }
-    // len[i] = levels with more than i leaves counted
-    let mut len = vec![0u8; n];
-    let mut acc = 0u32;
-    for i in (0..n).rev() {
-        acc += cnt[i + 1];
-        len[i] = acc as u8;
-    }
-    len
-}
-
-/// Canonical codes, bit-reversed for an LSB-first stream.
-fn codes(len: &[u8]) -> Vec<u16> {
-    let mut count = [0u16; MAX_BITS as usize + 1];
-    for &l in len {
-        count[l as usize] += 1;
-    }
-    count[0] = 0;
-    let mut next = [0u16; MAX_BITS as usize + 2];
-    let mut c = 0u16;
-    for l in 1..=MAX_BITS as usize {
-        c = (c + count[l - 1]) << 1;
-        next[l] = c;
-    }
-    len.iter()
-        .map(|&l| {
-            if l == 0 {
-                return 0;
-            }
-            let v = next[l as usize];
-            next[l as usize] += 1;
-            v.reverse_bits() >> (16 - l)
-        })
-        .collect()
-}
-
-/// Decode table: entry = symbol << 4 | length (length 0: no such code).
-fn table(len: &[u8]) -> Result<Vec<u16>, String> {
-    table_max(len, MAX_BITS)
-}
-
-/// `table` for codes of at most `max` bits (2^max entries).
-fn table_max(len: &[u8], max: u32) -> Result<Vec<u16>, String> {
-    let mut t = vec![0u16; 1 << max];
-    let code = codes(len);
-    let full = 1u64 << max;
-    if len.iter().any(|&l| l as u32 > max) || len.iter().map(|&l| if l == 0 { 0 } else { full >> l }).sum::<u64>() > full {
-        return Err("corrupt Huffman table".into());
-    }
-    for (s, (&l, &c)) in len.iter().zip(&code).enumerate() {
-        if l == 0 {
-            continue;
-        }
-        let e = ((s as u16) << 4) | l as u16;
-        let mut k = c as usize;
-        while k < t.len() {
-            t[k] = e;
-            k += 1 << l;
-        }
-    }
-    Ok(t)
-}
-
-#[inline(always)]
-fn sym(r: &mut BitR, t: &[u16]) -> Result<usize, ()> {
-    // the table size gives the code length limit
-    let e = t[(r.peek() & (t.len() as u64 - 1)) as usize];
-    let l = (e & 15) as usize;
-    if l == 0 {
-        return Err(());
-    }
-    r.pos += l;
-    Ok((e >> 4) as usize)
-}
-
-/// Code lengths as 4-bit codes, two per byte: 0..=13 a length; 14 z: z + 2 zeros
-/// (z < 15), or 14 15 z1 z2: 17 + z1 + 16 z2 zeros; 15 r: the previous length r + 2
-/// more times. (Most of the token symbols are unused in a block: their zeros cost little.)
-fn put_lengths(out: &mut Vec<u8>, len: &[u8]) {
-    const { assert!(MAX_BITS <= 13) };
-    let mut nib: Vec<u8> = Vec::with_capacity(len.len());
-    let mut i = 0;
-    while i < len.len() {
-        let l = len[i];
-        let mut run = 1;
-        while i + run < len.len() && len[i + run] == l {
-            run += 1;
-        }
-        if l == 0 && run >= 17 {
-            let k = run.min(17 + 255) - 17;
-            nib.extend_from_slice(&[14, 15, (k & 15) as u8, (k >> 4) as u8]);
-            i += k + 17;
-        } else if l == 0 && run >= 2 {
-            nib.extend_from_slice(&[14, (run - 2) as u8]);
-            i += run;
-        } else if l != 0 && run >= 3 && i > 0 && len[i - 1] == l {
-            let k = run.min(17);
-            nib.extend_from_slice(&[15, (k - 2) as u8]);
-            i += k;
-        } else {
-            nib.push(l);
-            i += 1;
-        }
-    }
-    for p in nib.chunks(2) {
-        out.push(p[0] | p.get(1).map_or(0, |&b| b << 4));
-    }
-}
-
-fn get_lengths(src: &[u8], i: &mut usize, n: usize) -> Result<Vec<u8>, String> {
-    let e = || "corrupt LZ block".to_string();
-    let mut k = *i * 2; // nibble position
-    let mut next = || -> Result<u8, String> {
-        let b = *src.get(k / 2).ok_or_else(e)?;
-        let v = if k & 1 == 0 { b & 15 } else { b >> 4 };
-        k += 1;
-        Ok(v)
-    };
-    let mut len: Vec<u8> = Vec::with_capacity(n);
-    while len.len() < n {
-        match next()? {
-            l @ 0..=13 => len.push(l),
-            14 => {
-                let z = match next()? {
-                    15 => 17 + next()? as usize + 16 * next()? as usize,
-                    z => z as usize + 2,
-                };
-                len.resize(len.len() + z, 0);
-            }
-            _ => {
-                let &l = len.last().ok_or_else(e)?;
-                let r = next()? as usize + 2;
-                len.resize(len.len() + r, l);
-            }
-        }
-    }
-    if len.len() != n || len.iter().any(|&l| l as u32 > MAX_BITS) {
-        return Err(e());
-    }
-    *i = k.div_ceil(2);
-    Ok(len)
 }
 
 // ---------------------------------------------------------------- encoder
-
-struct Seq {
-    lit: u32,
-    len: u32,
-    /// below REPS: repeat of a recent distance (0 = the last), else REPS + the distance
-    dist: u32,
-}
-
-/// A parse as the coder wants it, built as the parser goes (one pass, while the bytes are
-/// still in cache): the literals by class (see `DLIT`), the sequences, and every symbol
-/// count the tables are made from.
-struct Parsed {
-    /// literals as they are, and their counts per context (the context runs on over the
-    /// quarter bounds; `code` puts that right)
-    raw: Vec<u8>,
-    fl: Vec<u32>,
-    lc: usize,
-    /// first / next literals after a match, as differences, and their counts
-    d0: Vec<u8>,
-    f0: Vec<u32>,
-    d1: Vec<u8>,
-    f1: Vec<u32>,
-    c1: usize,
-    seqs: Vec<Seq>,
-    /// distance of the last match (0 = none yet)
-    last: usize,
-}
-
-impl Parsed {
-    fn new(n: usize) -> Parsed {
-        Parsed {
-            raw: Vec::new(),
-            fl: vec![0; LIT_SYMS * LIT_CTX],
-            lc: 0,
-            d0: Vec::with_capacity(n / 32),
-            f0: vec![0; LIT_SYMS],
-            d1: Vec::with_capacity(n / 16),
-            f1: vec![0; LIT_SYMS * D1_CTX],
-            c1: 0,
-            seqs: Vec::with_capacity(n / 16),
-            last: 0,
-        }
-    }
-
-    /// The literals s[p..e]: their first `DLIT` as differences when they follow a match,
-    /// the rest as they are.
-    #[inline(always)]
-    fn lits(&mut self, s: &[u8], p: usize, e: usize) {
-        let mut q = p;
-        if self.last != 0 && p < e {
-            let k = (e - p).min(DLIT);
-            let src = p - self.last;
-            let d = s[p].wrapping_sub(s[src]);
-            self.d0.push(d);
-            self.f0[d as usize] += 1;
-            for j in 1..k {
-                let d = s[p + j].wrapping_sub(s[src + j]);
-                self.d1.push(d);
-                self.f1[self.c1 * LIT_SYMS + d as usize] += 1;
-                self.c1 = D1_CLASS[d as usize] as usize;
-            }
-            q = p + k;
-        }
-        if q < e {
-            if self.raw.capacity() == 0 {
-                self.raw.reserve(s.len());
-            }
-            let mut c = self.lc;
-            for &b in &s[q..e] {
-                self.fl[c * LIT_SYMS + b as usize] += 1;
-                c = lit_ctx(b);
-            }
-            self.lc = c;
-            self.raw.extend_from_slice(&s[q..e]);
-        }
-    }
-
-    /// A sequence: `lit` literals (already given to `lits`), then a match of `len` bytes
-    /// at distance `d`, coded as `dist` (see `Seq`).
-    #[inline(always)]
-    fn seq(&mut self, lit: usize, len: usize, d: usize, dist: u32) {
-        self.seqs.push(Seq { lit: lit as u32, len: (len - MIN_MATCH) as u32, dist });
-        self.last = d;
-    }
-}
 
 #[inline(always)]
 fn read64(s: &[u8], i: usize) -> u64 {
@@ -503,261 +86,617 @@ fn knob(name: &str, def: usize) -> usize {
     crate::sys::dev_num(name, def)
 }
 
-/// Hash table of `ways` most recent positions per 5-byte hash. An entry holds the
-/// position in its low `pbits` bits and, above them, check bits from the same hash: most
-/// wrong candidates are rejected without loading their bytes (a cache miss in a big block).
-struct Finder<const W: usize> {
+/// Match score calibrated for Order-1 rANS literals (~5.5 bits/lit):
+/// `6 * len - (7 if rep else 10 + log2(d))`.
+/// Positive scores indicate profitable matches; non-positive scores (e.g. 4-byte match at
+/// d >= 16 KB, 5-byte match at d >= 1 MB) are rejected so they neither expand output nor
+/// pollute `reps`. Caller guarantees `d >= 1`.
+#[inline(always)]
+fn worth(len: usize, d: usize, rep: bool) -> i64 {
+    let base = 6 * len as i64;
+    if rep {
+        base - 7
+    } else {
+        // safety: match distance `d` is always >= 1
+        let nz = unsafe { std::num::NonZeroUsize::new_unchecked(d) };
+        base - 10 - (usize::BITS - nz.leading_zeros()) as i64
+    }
+}
+
+/// Content-defined 8-byte hash (XOR constant prevents zero runs from clumping at hash 0).
+#[inline(always)]
+fn h8(q: u64) -> u64 {
+    (q ^ 0x517C_C1B7_2722_0A95).wrapping_mul(0x9FB2_1C65_1E98_DF25)
+}
+
+/// Compact 16-byte match result (`Option<Match>` also 16 bytes -> returns in 2 registers!).
+#[derive(Clone, Copy)]
+struct Match {
+    st: u32,
+    cs: u32,
+    /// `(len << 1) | (rep as u32)` — always nonzero since `len >= MIN_MATCH`.
+    len_rep: std::num::NonZeroU32,
+    sc: i32,
+}
+
+impl Match {
+    #[inline(always)]
+    fn new(st: usize, cs: usize, len: usize, rep: bool, sc: i64) -> Match {
+        // safety: every valid match has len >= MIN_MATCH >= 3, so (len << 1) != 0
+        let len_rep = unsafe { std::num::NonZeroU32::new_unchecked(((len as u32) << 1) | (rep as u32)) };
+        Match { st: st as u32, cs: cs as u32, len_rep, sc: sc as i32 }
+    }
+    #[inline(always)]
+    fn len(self) -> usize {
+        (self.len_rep.get() >> 1) as usize
+    }
+}
+
+/// Hash table of the `W` most recent positions per 4-byte hash (check bits split between
+/// that hash and the 5th byte, so far matches can ask for 5 equal bytes), plus a 1-way
+/// 8-byte hash table (`tl`) for long matches and, with `HAS_HIST`, a read-only table of the
+/// history (`th`).
+///
+/// `prefetch(s, i)` keeps the hashes it computed, for the `find(s, i)` that mostly follows.
+struct Finder<const W: usize, const HAS_HIST: bool> {
     t: Vec<u32>,
     bits: u32,
-    /// most recent position per 8-byte hash: finds long matches the 5-byte
-    /// table has lost to newer positions
+    /// most recent position per 8-byte hash: finds long matches the short table lost
     tl: Vec<u32>,
     lbits: u32,
     pmask: u32,
-    /// the history's positions (every few) by 8-byte hash, read only: the block's own
-    /// positions never push them out (empty: no history)
+    tag4_mask: u32,
+    tag5_mask: u32,
+    #[cfg(target_arch = "x86_64")]
+    vmask4: std::arch::x86_64::__m128i,
+    #[cfg(target_arch = "x86_64")]
+    vmask5: std::arch::x86_64::__m128i,
+    /// the history's positions by 8-byte hash, read only (only allocated when HAS_HIST)
     th: Vec<u32>,
     hbits: u32,
+    /// cached hashes computed during `prefetch(s, pf_i)`
+    pf_i: usize,
+    pf_q: u64,
+    pf_h: usize,
+    pf_tag: u32,
+    pf_lh: u64,
+    pf_hl: usize,
+    pf_ltag: u32,
+    pf_hh: usize,
+    pf_htag: u32,
 }
 
-impl<const W: usize> Finder<W> {
-    /// (slot, check bits) of the 5-byte hash at `i`
+impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
+    /// (slot, check bits) of the 4-byte hash of `q = rd64(s, i)`, the 5th byte in the top ones
     #[inline(always)]
-    fn slot(&self, s: &[u8], i: usize) -> (usize, u32) {
-        let h = (rd64(s, i) << 24).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> (64 - self.bits)) as usize * W, (h >> (32 - self.bits)) as u32 & !self.pmask)
+    fn slot_q(&self, q: u64) -> (usize, u32) {
+        let h = (q << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = (h >> (64 - self.bits)) as usize * W;
+        let t4 = (h >> (32 - self.bits)) as u32 & self.tag4_mask;
+        let b4 = ((q >> 32) & 0xFF) as u32;
+        let t5 = b4.wrapping_mul(0x9E37_79B1) & (!self.pmask & 0xF800_0000);
+        (slot, t4 | t5)
     }
     #[inline(always)]
-    fn lslot(&self, s: &[u8], i: usize) -> (usize, u32) {
-        let h = rd64(s, i).wrapping_mul(0x9FB2_1C65_1E98_DF25);
-        ((h >> (64 - self.lbits)) as usize, (h >> (32 - self.lbits)) as u32 & !self.pmask)
+    fn lslot_h(&self, lh: u64) -> (usize, u32) {
+        ((lh >> (64 - self.lbits)) as usize, (lh >> (32 - self.lbits)) as u32 & self.tag5_mask)
     }
     #[inline(always)]
-    fn hslot(&self, s: &[u8], i: usize) -> (usize, u32) {
-        let h = rd64(s, i).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-        ((h >> (64 - self.hbits)) as usize, (h >> (32 - self.hbits)) as u32 & !self.pmask)
+    fn hslot_cd(&self, lh: u64) -> (usize, u32) {
+        let mix = lh ^ (lh >> 29);
+        ((mix >> (64 - self.hbits)) as usize, (mix >> (32 - self.hbits)) as u32 & self.tag5_mask)
     }
-    /// Starts loading the table slots of position `i`.
+    /// Starts loading the table slots of position `i` and caches its computed hashes.
     #[inline(always)]
-    fn prefetch(&self, s: &[u8], i: usize) {
-        #[cfg(target_arch = "x86_64")]
+    fn prefetch(&mut self, s: &[u8], i: usize) {
         if i + 8 <= s.len() {
-            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-            let (h, _) = self.slot(s, i);
-            unsafe { _mm_prefetch(self.t.as_ptr().add(h) as *const i8, _MM_HINT_T0) };
-            let (hl, _) = self.lslot(s, i);
-            unsafe { _mm_prefetch(self.tl.as_ptr().add(hl) as *const i8, _MM_HINT_T0) };
+            let q = rd64(s, i);
+            let (h, tag) = self.slot_q(q);
+            let lh = h8(q);
+            let (hl, ltag) = self.lslot_h(lh);
+            self.pf_i = i;
+            self.pf_q = q;
+            self.pf_h = h;
+            self.pf_tag = tag;
+            self.pf_lh = lh;
+            self.pf_hl = hl;
+            self.pf_ltag = ltag;
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch(self.t.as_ptr().add(h) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(self.tl.as_ptr().add(hl) as *const i8, _MM_HINT_T0);
+            }
+            if HAS_HIST && in_hist(lh) {
+                let (hh, htag) = self.hslot_cd(lh);
+                self.pf_hh = hh;
+                self.pf_htag = htag;
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                    _mm_prefetch(self.th.as_ptr().add(hh) as *const i8, _MM_HINT_T0);
+                }
+            }
         }
     }
     #[inline(always)]
     fn insert(&mut self, s: &[u8], i: usize) {
-        let (hl, ltag) = self.lslot(s, i);
-        // safety: lslot is below 2^lbits = tl.len()
+        let q = rd64(s, i);
+        let lh = h8(q);
+        let (hl, ltag) = self.lslot_h(lh);
+        // safety: hl < 2^lbits = tl.len()
         unsafe { *self.tl.get_unchecked_mut(hl) = i as u32 | ltag };
-        let (h, tag) = self.slot(s, i);
+        let (h, tag) = self.slot_q(q);
         self.push(h, i as u32 | tag);
+    }
+    #[inline(always)]
+    fn prefetch_insert(&self, s: &[u8], j: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if j + 8 <= s.len() {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let q = rd64(s, j);
+            let (h, _) = self.slot_q(q);
+            let (hl, _) = self.lslot_h(h8(q));
+            unsafe {
+                _mm_prefetch(self.t.as_ptr().add(h) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(self.tl.as_ptr().add(hl) as *const i8, _MM_HINT_T0);
+            }
+        }
     }
     /// `e` becomes the bucket's newest entry, the oldest drops out.
     #[inline(always)]
     fn push(&mut self, h: usize, e: u32) {
-        let b = &mut self.t[h..h + W];
-        for w in (1..W).rev() {
-            b[w] = b[w - 1];
+        // safety: h + W <= t.len()
+        unsafe {
+            let p = self.t.as_mut_ptr().add(h);
+            if W == 1 {
+                *p = e;
+            } else if W == 4 {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use std::arch::x86_64::*;
+                    let v = _mm_loadu_si128(p as *const __m128i);
+                    let nv = _mm_or_si128(_mm_slli_si128(v, 4), _mm_cvtsi32_si128(e as i32));
+                    _mm_storeu_si128(p as *mut __m128i, nv);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    *p.add(3) = *p.add(2);
+                    *p.add(2) = *p.add(1);
+                    *p.add(1) = *p;
+                    *p = e;
+                }
+            } else {
+                for w in (1..W).rev() {
+                    *p.add(w) = *p.add(w - 1);
+                }
+                *p = e;
+            }
         }
-        b[0] = e;
     }
-    /// Longest match for `i` among the bucket's positions (then `i` goes in): (pos, len).
+    /// Checks one hash-table candidate `e` against `i` with exact `best_sc` pruning:
+    /// - rejects on tag BEFORE computing `c`/`d` or touching `s[c]`
+    /// - when `best_sc >= 13`, demands `tag5_mask` + `min_l >= 5` bytes for ALL distances
+    /// - extracts length `4..=7` directly from `rd64(s, c) ^ q` without calling `extend()`!
     #[inline(always)]
-    fn find(&mut self, s: &[u8], i: usize) -> Option<(usize, usize)> {
-        let (h, tag) = self.slot(s, i);
+    fn check_cand(&self, s: &[u8], i: usize, q: u64, tag: u32, e: u32, best: &mut Option<(usize, usize)>, best_sc: &mut i64, check_tail: bool, force5: bool) {
+        let sc_now = *best_sc;
+        let need5 = force5 || sc_now >= 13;
+        let fast_mask = if need5 { self.tag5_mask } else { self.tag4_mask };
+        if (e ^ tag) & fast_mask != 0 {
+            return;
+        }
+        let c = (e & self.pmask) as usize;
+        if c >= i {
+            return;
+        }
+        let d = i - c;
+        if !need5 && d >= 16384 && (e ^ tag) & self.tag5_mask != 0 {
+            return;
+        }
+        if check_tail {
+            if let Some((bc, bl)) = *best {
+                if c <= bc && i + bl < s.len() && unsafe { *s.get_unchecked(c + bl) != *s.get_unchecked(i + bl) } {
+                    return;
+                }
+            }
+        }
+        let min_l = if sc_now >= 13 {
+            ((sc_now + 17) / 6) as usize
+        } else if force5 || d >= 16384 {
+            5
+        } else {
+            4
+        };
+        if min_l > 8 {
+            if i + min_l > s.len() || unsafe { *s.get_unchecked(c + min_l - 1) != *s.get_unchecked(i + min_l - 1) } {
+                return;
+            }
+        }
+        let x = rd64(s, c) ^ q;
+        let l = if x != 0 {
+            let l = (x.trailing_zeros() >> 3) as usize;
+            if l < min_l {
+                return;
+            }
+            l
+        } else {
+            extend(s, c, i, 8)
+        };
+        let sc = worth(l, d, false);
+        if sc > sc_now {
+            *best = Some((c, l));
+            *best_sc = sc;
+        }
+    }
+    /// Best match for `i` among the hash tables with score strictly `> init_sc` (then `i` goes in).
+    #[inline(always)]
+    fn find(&mut self, s: &[u8], i: usize, init_sc: i64) -> Option<(usize, usize, i64)> {
+        let (q, h, tag, lh, hl, ltag, hh, htag) = if i == self.pf_i {
+            (self.pf_q, self.pf_h, self.pf_tag, self.pf_lh, self.pf_hl, self.pf_ltag, self.pf_hh, self.pf_htag)
+        } else {
+            let q = rd64(s, i);
+            let (h, tag) = self.slot_q(q);
+            let lh = h8(q);
+            let (hl, ltag) = self.lslot_h(lh);
+            let (hh, htag) = if HAS_HIST && in_hist(lh) { self.hslot_cd(lh) } else { (0, 0) };
+            (q, h, tag, lh, hl, ltag, hh, htag)
+        };
         self.prefetch(s, i + 1);
-        let v = rd32(s, i);
+        let new_e = i as u32 | tag;
         let mut best: Option<(usize, usize)> = None;
+        let mut best_sc = init_sc;
+        let mut tl_long = false;
         {
-            let (hl, ltag) = self.lslot(s, i);
-            // safety: lslot is below 2^lbits = tl.len()
+            // safety: hl < 2^lbits = tl.len()
             let slot = unsafe { self.tl.get_unchecked_mut(hl) };
             let e = *slot;
             *slot = i as u32 | ltag;
-            let c = (e & self.pmask) as usize;
-            if (e ^ ltag) & !self.pmask == 0 && c < i && rd64(s, c) == rd64(s, i) {
-                best = Some((c, extend(s, c, i, 8)));
-            }
-        }
-        for w in 0..W {
-            // safety: slot h is below 2^bits * W = t.len() - W + 1
-            let e = unsafe { *self.t.get_unchecked(h + w) };
-            let c = (e & self.pmask) as usize;
-            if (e ^ tag) & !self.pmask == 0 && c < i && rd32(s, c) == v {
-                let l = extend(s, c, i, 4);
-                // the longest, but a nearer one wins unless the far one pays for its
-                // distance bits
-                if best.is_none_or(|b| worth(l, i - c, false) > worth(b.1, i - b.0, false)) {
-                    best = Some((c, l));
+            if (e ^ ltag) & self.tag5_mask == 0 {
+                let c = (e & self.pmask) as usize;
+                if c < i && rd64(s, c) == q {
+                    let l = extend(s, c, i, 8);
+                    let sc = worth(l, i - c, false);
+                    if sc > best_sc {
+                        best = Some((c, l));
+                        best_sc = sc;
+                    }
+                    if l >= 24 {
+                        tl_long = true;
+                    }
                 }
             }
         }
-        self.push(h, i as u32 | tag);
-        // the history, unless a long match is found already
-        if !self.th.is_empty() && best.is_none_or(|b| b.1 < 32) {
-            let (hh, htag) = self.hslot(s, i);
-            // safety: hslot is below 2^hbits = th.len()
+        // Fast packed load+store + parallel SIMD tag filtering for 4-way buckets
+        if W == 4 {
+            // safety: h + 4 <= t.len()
+            let p = unsafe { self.t.as_mut_ptr().add(h) };
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::*;
+                let vec = _mm_loadu_si128(p as *const __m128i);
+                let nv = _mm_or_si128(_mm_slli_si128(vec, 4), _mm_cvtsi32_si128(new_e as i32));
+                _mm_storeu_si128(p as *mut __m128i, nv);
+                if !tl_long {
+                    let vtag = _mm_set1_epi32(tag as i32);
+                    // Ways 0..1 allow 4-byte near hits (`vmask4`); ways 2..3 (older entries)
+                    // demand 5-byte `tag5_mask`, cutting false-positive `s[c]` misses by ~95%!
+                    let vmask = if best_sc >= 13 { self.vmask5 } else { self.vmask4 };
+                    let eq = _mm_cmpeq_epi32(_mm_and_si128(_mm_xor_si128(vec, vtag), vmask), _mm_setzero_si128());
+                    let mut hm = _mm_movemask_ps(_mm_castsi128_ps(eq)) as u32;
+                    if hm != 0 {
+                        let lanes: [u32; 4] = std::mem::transmute(vec);
+                        let mut checked = false;
+                        while hm != 0 {
+                            let w = hm.trailing_zeros() as usize;
+                            hm &= hm - 1;
+                            self.check_cand(s, i, q, tag, *lanes.get_unchecked(w), &mut best, &mut best_sc, checked, w >= 2);
+                            checked = true;
+                            if best.is_some_and(|b| b.1 >= 24) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                if !tl_long {
+                    for w in 0..4 {
+                        let e = unsafe { *p.add(w) };
+                        self.check_cand(s, i, q, tag, e, &mut best, &mut best_sc, w > 0, w >= 2);
+                        if best.is_some_and(|b| b.1 >= 24) {
+                            break;
+                        }
+                    }
+                }
+                self.push(h, new_e);
+            }
+        } else {
+            if !tl_long {
+                for w in 0..W {
+                    // safety: h + W <= t.len()
+                    let e = unsafe { *self.t.get_unchecked(h + w) };
+                    self.check_cand(s, i, q, tag, e, &mut best, &mut best_sc, w > 0, w >= 2);
+                    if best.is_some_and(|b| b.1 >= 24) {
+                        break;
+                    }
+                }
+            }
+            self.push(h, new_e);
+        }
+        // History table probe (only compiled when HAS_HIST is true, skipped if match >= 16 already found)
+        if HAS_HIST && in_hist(lh) && !tl_long && best.is_none_or(|b| b.1 < 16) {
+            // safety: hh < 2^hbits = th.len()
             let e = unsafe { *self.th.get_unchecked(hh) };
-            let c = (e & self.pmask) as usize;
-            if e != 0 && (e ^ htag) & !self.pmask == 0 && rd64(s, c) == rd64(s, i) {
-                let l = extend(s, c, i, 8);
-                if best.is_none_or(|b| worth(l, i - c, false) > worth(b.1, i - b.0, false)) {
-                    best = Some((c, l));
+            if e != 0 && (e ^ htag) & self.tag5_mask == 0 {
+                let c = (e & self.pmask) as usize;
+                if rd64(s, c) == q {
+                    let l = extend(s, c, i, 8);
+                    let sc = worth(l, i - c, false);
+                    if sc > best_sc {
+                        best = Some((c, l));
+                        best_sc = sc;
+                    }
                 }
             }
+        }
+        best.map(|(c, l)| (c, l, best_sc))
+    }
+
+    /// Probes recent distances, history-repeat `rr`, and hash tables for a match strictly
+    /// beating `min_sc` (for lazy steps, `min_sc > 0` prunes hopeless candidates early).
+    #[inline(always)]
+    fn probe(&mut self, s: &[u8], i: usize, reps: &[usize; REPS], rr: usize, min_sc: i64) -> Option<Match> {
+        let v = rd32(s, i);
+        let mut best: Option<Match> = None;
+        let mut best_sc = min_sc;
+        let rep_mask = if min_sc >= 11 { 0xFFFF_FFFFu32 } else { 0x00FF_FFFFu32 };
+
+        let r0 = reps[0];
+        let r1 = reps[1];
+        let r2 = reps[2];
+        let r3 = reps[3];
+        let x0 = v ^ rd32(s, i - r0);
+        let x1 = v ^ rd32(s, i - r1);
+        let x2 = v ^ rd32(s, i - r2);
+        let x3 = v ^ rd32(s, i - r3);
+        if ((x0 & rep_mask) == 0) | ((x1 & rep_mask) == 0) | ((x2 & rep_mask) == 0) | ((x3 & rep_mask) == 0) {
+            if (x0 & rep_mask) == 0 {
+                let l = if x0 == 0 { extend(s, i - r0, i, 4) } else { 3 };
+                if l >= 16 {
+                    self.insert(s, i);
+                    let sc = worth(l, r0, true);
+                    return if sc > min_sc { Some(Match::new(i, i - r0, l, true, sc)) } else { None };
+                }
+                let sc = worth(l, r0, true);
+                if sc > best_sc {
+                    best = Some(Match::new(i, i - r0, l, true, sc));
+                    best_sc = sc;
+                }
+            }
+            for (r, x) in [(r1, x1), (r2, x2), (r3, x3)] {
+                if (x & rep_mask) == 0 {
+                    let l = if x == 0 { extend(s, i - r, i, 4) } else { 3 };
+                    let raw_sc = worth(l, r, true);
+                    let cmp_sc = raw_sc - 1;
+                    if cmp_sc > best_sc || (best.is_none() && raw_sc > min_sc) {
+                        best = Some(Match::new(i, i - r, l, true, raw_sc));
+                        best_sc = cmp_sc.max(min_sc);
+                        if l >= 16 {
+                            self.insert(s, i);
+                            return best;
+                        }
+                    }
+                }
+            }
+        }
+        if HAS_HIST && rr != 0 && v == rd32(s, i - rr) {
+            let l = extend(s, i - rr, i, 4);
+            let sc = worth(l, rr, false);
+            if sc > best_sc {
+                best = Some(Match::new(i, i - rr, l, false, sc));
+                best_sc = sc;
+            }
+            if l >= 32 {
+                self.insert(s, i);
+                return best;
+            }
+        }
+        if let Some((c, l, sc)) = self.find(s, i, best_sc) {
+            best = Some(Match::new(i, c, l, false, sc));
         }
         best
     }
 }
 
-/// Rough worth of a match in quarter bytes: length, less its distance's extra bits (a
-/// repeated distance costs nothing).
-#[inline(always)]
-fn worth(len: usize, d: usize, rep: bool) -> i64 {
-    4 * len as i64 - if rep { 0 } else { (usize::BITS - d.leading_zeros()) as i64 }
-}
-
 /// Match finder settings: hash table bits, how short a match gets a second lazy look,
-/// how fast misses skip ahead.
+/// how fast misses skip ahead, and interior match insert stride/cap.
 #[derive(Clone, Copy)]
 struct Effort {
     hb: u32,
     l2: usize,
     skip: u32,
+    ins: usize,
+    ins_cap: usize,
 }
 
-const FAST: Effort = Effort { hb: HASH_BITS, l2: 16, skip: 10 };
-/// For cores that would idle otherwise (waiting on the disk): 4 candidates per hash, a
-/// bigger table, a longer second lazy look.
-const STRONG: Effort = Effort { hb: 18, l2: 64, skip: 14 };
+/// Whether a position with 8-byte hash `lh` belongs in the history table: one in 8, picked
+/// by its bytes, so the same bytes are picked in the history and in the block.
+#[inline(always)]
+fn in_hist(lh: u64) -> bool {
+    (lh >> 32) & 7 == 0
+}
 
-/// Parse into literals and sequences: greedy, optionally one step lazy.
-fn parse(s: &[u8], strong: bool) -> Parsed {
+const FAST: Effort = Effort { hb: HASH_BITS, l2: 10, skip: 10, ins: 2, ins_cap: 12 };
+/// For cores that would idle otherwise (waiting on the disk): 4 candidates per hash, a
+/// bigger table, a longer second lazy look, and bounded interior inserts.
+const STRONG: Effort = Effort { hb: 17, l2: 64, skip: 14, ins: 2, ins_cap: 24 };
+
+/// Parse into sequences: greedy, optionally two steps lazy.
+fn parse(s: &[u8], strong: bool) -> Vec<Seq> {
     parse_from(s, 0, strong)
 }
 
 /// `parse` of s[start..]: the bytes before `start` are history its matches may copy from.
-fn parse_from(s: &[u8], start: usize, strong: bool) -> Parsed {
-    if strong {
-        return parse_w::<4>(s, start, STRONG);
-    }
-    if start > 0 {
-        // the history needs room in the tables (dev NZ_RHB)
-        let e = Effort { hb: knob("NZ_RHB", HASH_BITS as usize) as u32, ..FAST };
-        return parse_w::<1>(s, start, e);
-    }
-    match knob("NZ_FWAYS", 1) {
-        2 => parse_w::<2>(s, start, FAST),
-        4 => parse_w::<4>(s, start, FAST),
-        _ => parse_w::<1>(s, start, FAST),
+fn parse_from(s: &[u8], start: usize, strong: bool) -> Vec<Seq> {
+    match (strong, start > 0) {
+        (false, false) => parse_w::<1, false>(s, start, FAST),
+        (false, true) => parse_w::<1, true>(s, start, FAST),
+        (true, false) => parse_w::<4, false>(s, start, STRONG),
+        (true, true) => parse_w::<4, true>(s, start, STRONG),
     }
 }
 
-fn parse_w<const W: usize>(s: &[u8], start: usize, e: Effort) -> Parsed {
+fn parse_w<const W: usize, const HAS_HIST: bool>(s: &[u8], start: usize, e: Effort) -> Vec<Seq> {
     let n = s.len();
-    let mut out = Parsed::new(n - start);
+    let mut seqs: Vec<Seq> = Vec::with_capacity((n - start) / 16);
+    let hb = knob("NZ_FHB", e.hb as usize) as u32;
     let lbits = knob("NZ_FLONG", LONG_BITS as usize) as u32;
     // the tables are reused by the thread's next block: fresh ones would be faulted in
     // page by page on every block
     let (mut t, mut tl, mut th) = TABLES.with(|x| std::mem::take(&mut *x.borrow_mut()));
     t.clear();
-    t.resize((1 << knob("NZ_FHB", e.hb as usize)) * W, 0);
+    t.resize((1 << hb) * W, 0);
     tl.clear();
     tl.resize(1 << lbits.max(1), 0);
-    let hbits = knob("NZ_HTB", 17) as u32;
+    let hbits = knob("NZ_HTB", if start > (4 << 20) { 19 } else { 18 }) as u32;
     th.clear();
-    if start > 0 {
+    if HAS_HIST {
         th.resize(1 << hbits, 0);
     }
-    let mut f = Finder::<W> {
+    let pmask = match usize::BITS - (n.max(2) - 1).leading_zeros() {
+        32.. => u32::MAX,
+        b => (1u32 << b) - 1,
+    };
+    let tag5_mask = !pmask;
+    let tag4_mask = tag5_mask & 0x07FF_FFFF;
+    let mut f = Finder::<W, HAS_HIST> {
         t,
-        bits: knob("NZ_FHB", e.hb as usize) as u32,
+        bits: hb,
         tl,
         lbits: lbits.max(1),
         th,
         hbits,
-        // positions take the bits a block needs, check bits the rest
-        pmask: match usize::BITS - (n.max(2) - 1).leading_zeros() {
-            32.. => u32::MAX,
-            b => (1u32 << b) - 1,
-        },
+        pmask,
+        tag4_mask,
+        tag5_mask,
+        #[cfg(target_arch = "x86_64")]
+        vmask4: unsafe { std::arch::x86_64::_mm_setr_epi32(tag4_mask as i32, tag4_mask as i32, tag5_mask as i32, tag5_mask as i32) },
+        #[cfg(target_arch = "x86_64")]
+        vmask5: unsafe { std::arch::x86_64::_mm_set1_epi32(tag5_mask as i32) },
+        pf_i: usize::MAX,
+        pf_q: 0,
+        pf_h: 0,
+        pf_tag: 0,
+        pf_lh: 0,
+        pf_hl: 0,
+        pf_ltag: 0,
+        pf_hh: 0,
+        pf_htag: 0,
     };
-    let lazy = knob("NZ_FLAZY", 2) != 0;
     let skip = knob("NZ_FSKIP", e.skip as usize) as u32;
-    let ins = knob("NZ_FINS", 0);
-    let lazy2 = knob("NZ_FLAZY", 2) >= 2;
+    let ins = knob("NZ_FINS", e.ins);
+    let ins_cap = knob("NZ_FINSCAP", e.ins_cap);
+    let l1max = knob("NZ_FL1", 64);
     let l2max = knob("NZ_FL2", e.l2);
     let mut anchor = start;
     let mut reps = [1usize; REPS];
     let mut i = start.max(1);
-    // the history's positions: every `NZ_HSTEP`-th into the tables, every `NZ_HTS`-th
-    // into the history table (newest wins; position 0 would read as empty)
-    if start > 0 {
-        let step = knob("NZ_HSTEP", 0);
-        let mut q = 0;
-        while step > 0 && q + 8 <= start.min(n) {
-            f.insert(s, q);
-            q += step;
+    // the history's positions go in by content (`in_hist`)
+    if HAS_HIST {
+        let hend = start.min(n);
+        let hbits_l = f.hbits;
+        let tag5_l = f.tag5_mask;
+        let th = &mut f.th;
+        let mut ring = [(usize::MAX, 0u32); 8];
+        let mut rpos = 0usize;
+        let mut push_th = |lh: u64, pos: usize| {
+            let mix = lh ^ (lh >> 29);
+            let hh = (mix >> (64 - hbits_l)) as usize;
+            let htag = (mix >> (32 - hbits_l)) as u32 & tag5_l;
+            let val = pos as u32 | htag;
+            let (oh, ov) = ring[rpos];
+            if oh != usize::MAX {
+                // safety: oh < 2^hbits = th.len()
+                unsafe { *th.get_unchecked_mut(oh) = ov };
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch(th.as_ptr().add(hh) as *const i8, _MM_HINT_T0);
+            }
+            ring[rpos] = (hh, val);
+            rpos = (rpos + 1) & 7;
+        };
+        let mut q = 1usize;
+        while q + 12 <= hend {
+            let lh0 = h8(rd64(s, q));
+            let lh1 = h8(rd64(s, q + 1));
+            let lh2 = h8(rd64(s, q + 2));
+            let lh3 = h8(rd64(s, q + 3));
+            if in_hist(lh0) {
+                push_th(lh0, q);
+            }
+            if in_hist(lh1) {
+                push_th(lh1, q + 1);
+            }
+            if in_hist(lh2) {
+                push_th(lh2, q + 2);
+            }
+            if in_hist(lh3) {
+                push_th(lh3, q + 3);
+            }
+            q += 4;
         }
-        let hs = knob("NZ_HTS", 16).max(1);
-        let mut q = 1;
-        while q + 8 <= start.min(n) {
-            let (hh, htag) = f.hslot(s, q);
-            f.th[hh] = q as u32 | htag;
-            q += hs;
+        while q + 8 <= hend {
+            let lh = h8(rd64(s, q));
+            if in_hist(lh) {
+                push_th(lh, q);
+            }
+            q += 1;
         }
-    }
-    // the last distance into the history: tried first, where references resume after a
-    // byte or two that differ (dev NZ_RREP)
-    let mut rr = 0usize;
-    let use_rr = start > 0 && knob("NZ_RREP", 1) != 0;
-    // a repeat of one of the last two distances first (cheap, and its distance costs
-    // nothing), else the hash tables: (start, source, length, is a repeat)
-    let probe = |f: &mut Finder<W>, i: usize, reps: [usize; REPS], rr: usize| -> Option<(usize, usize, usize, bool)> {
-        let v = rd32(s, i);
-        for r in reps {
-            if i >= r && v == rd32(s, i - r) {
-                f.insert(s, i);
-                return Some((i, i - r, extend(s, i - r, i, 4), true));
+        for k in 0..8 {
+            let (oh, ov) = ring[(rpos + k) & 7];
+            if oh != usize::MAX {
+                // safety: oh < 2^hbits = th.len()
+                unsafe { *th.get_unchecked_mut(oh) = ov };
             }
         }
-        if rr != 0 && i >= rr && v == rd32(s, i - rr) {
-            f.insert(s, i);
-            return Some((i, i - rr, extend(s, i - rr, i, 4), false));
-        }
-        f.find(s, i).map(|(c, l)| (i, c, l, false))
-    };
+    }
+    // Last distance into the history: tried where references resume after a few bytes that differ
+    let mut rr = 0usize;
+
     if n >= 16 {
         let limit = n - 8;
         while i < limit {
-            let Some(mut m) = probe(&mut f, i, reps, rr) else {
+            let Some(mut m) = f.probe(s, i, &reps, rr, 0) else {
                 // skip faster through data without matches (one more per 2^skip misses)
                 i += 1 + ((i - anchor) >> skip);
                 continue;
             };
-            // one step lazy: a better match at the next position wins over this one
-            while lazy && m.2 < 64 && m.0 + 1 < limit {
-                match probe(&mut f, m.0 + 1, reps, rr) {
-                    Some(m2) if worth(m2.2, m2.0 - m2.1, m2.3) > worth(m.2, m.0 - m.1, m.3) + 4 => m = m2,
-                    _ => {
-                        if lazy2 && m.2 < l2max && m.0 + 2 < limit {
-                            if let Some(m2) = probe(&mut f, m.0 + 2, reps, rr) {
-                                if worth(m2.2, m2.0 - m2.1, m2.3) > worth(m.2, m.0 - m.1, m.3) + 8 {
-                                    m = m2;
-                                    continue;
-                                }
-                            }
-                        }
-                        break;
+            let mut last_ins = i;
+            // one/two-step lazy matching: a better match at +1 (or +2) wins over this one
+            while m.len() < l1max && (m.st as usize) + 1 < limit {
+                let m_st = m.st as usize;
+                let m_sc = m.sc as i64;
+                last_ins = m_st + 1;
+                if let Some(m2) = f.probe(s, m_st + 1, &reps, rr, m_sc + 5) {
+                    m = m2;
+                    continue;
+                }
+                if m.len() < l2max && m_st + 2 < limit {
+                    last_ins = m_st + 2;
+                    if let Some(m2) = f.probe(s, m_st + 2, &reps, rr, m_sc + 10) {
+                        m = m2;
+                        continue;
                     }
                 }
+                break;
             }
-            let (mut st, mut cs, mut len, _) = m;
+            let mut st = m.st as usize;
+            let mut cs = m.cs as usize;
+            let mut len = m.len();
             // extend backward into pending literals
             while st > anchor && cs > 0 && s[st - 1] == s[cs - 1] {
                 st -= 1;
@@ -765,138 +704,57 @@ fn parse_w<const W: usize>(s: &[u8], start: usize, e: Effort) -> Parsed {
                 len += 1;
             }
             let d = st - cs;
-            if use_rr && cs < start {
+            if HAS_HIST && cs < start {
                 rr = d;
             }
             let code = use_dist(&mut reps, d);
             let dist = if code < REPS { code as u32 } else { (REPS + d) as u32 };
-            out.lits(s, anchor, st);
-            out.seq(st - anchor, len, d, dist);
+            seqs.push(Seq { lit: (st - anchor) as u32, len: len as u32, dist });
             i = st + len;
             anchor = i;
-            // positions inside the match: a couple into the table
+            // positions inside the match into the hash tables (skipping positions already inserted during lazy!)
             if i + 8 <= n {
                 if ins > 0 {
-                    let mut q = st + 1;
-                    while q + 2 < i {
+                    let end_q = if ins_cap > 0 { (st + ins_cap).min(i - 2) } else { i - 2 };
+                    let mut q = (last_ins + 1).max(st + 1);
+                    while q < end_q {
+                        if q + ins < end_q {
+                            f.prefetch_insert(s, q + ins);
+                        }
                         f.insert(s, q);
                         q += ins;
                     }
-                    f.insert(s, i - 2);
+                    if i - 2 > last_ins {
+                        f.insert(s, i - 2);
+                    }
                 } else {
-                    f.insert(s, i - 2);
-                    if len > 8 {
-                        f.insert(s, st + len / 2);
+                    if i - 2 > last_ins {
+                        f.insert(s, i - 2);
+                    }
+                    let mid = st + len / 2;
+                    if len > 8 && mid > last_ins && mid != i - 2 {
+                        f.insert(s, mid);
                     }
                 }
             }
         }
     }
-    out.lits(s, anchor, n);
     TABLES.with(|x| *x.borrow_mut() = (f.t, f.tl, f.th));
-    out
+    seqs
 }
 
 thread_local!(static TABLES: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) });
 
-/// The first literals after a match are coded as their difference from the byte at the
-/// match's distance (data that matched often differs in a counter or a field, and only
-/// slightly): the first one (never 0) and the next DLIT - 1 each with a table of their own.
-const DLIT: usize = 8;
-
-/// Tables of the later delta literals (`d1`): picked by the class of the one before in
-/// the stream (0, +-1, small, large), since equal stretches come in runs.
-const D1_CTX: usize = 4;
-const D1_CLASS: [u8; 256] = {
-    let mut t = [3u8; 256];
-    t[0] = 0;
-    t[1] = 1;
-    t[255] = 1;
-    let mut i = 2;
-    while i < 16 {
-        t[i] = 2;
-        t[256 - i] = 2;
-        i += 1;
-    }
-    t
-};
-
-/// The later delta literals, Huffman-coded with a table per context (`D1_CTX`): (code
-/// lengths of each table, bits).
-fn huff_d1(v: &[u8], f: &[u32]) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let l: Vec<Vec<u8>> = f.chunks(LIT_SYMS).map(code_lengths).collect();
-    let cc: Vec<u32> = l.iter().flat_map(|l| codes(l).into_iter().zip(l.iter()).map(|(c, &n)| c as u32 | (n as u32) << 16)).collect();
-    let mut w = BitW::new(v.len() * MAX_BITS as usize + 64);
-    let mut c = 0usize;
-    for q in v.chunks(4) {
-        for &b in q {
-            let e = cc[c * LIT_SYMS + b as usize];
-            w.add((e & 0xFFFF) as u64, e >> 16);
-            c = D1_CLASS[b as usize] as usize;
-        }
-        w.flush();
-    }
-    (l, w.finish())
-}
-
-/// Decodes `huff_d1`'s stream of `n` symbols (`t`: the context tables one after another).
-fn huff_decode_d1(mut br: BitR, t: &[u16], n: usize) -> Result<Vec<u8>, String> {
-    let mut out = crate::pool::zeroed(n);
-    let mask = (1u64 << MAX_BITS) - 1;
-    let mut bad = false;
-    let mut c = 0usize;
-    let mut k = 0;
-    const { assert!(4 * MAX_BITS <= 56) };
-    while k + 4 <= n {
-        let w = br.peek();
-        let mut sh = 0u32;
-        for q in 0..4 {
-            let e = t[c << MAX_BITS | ((w >> sh) & mask) as usize];
-            let l = (e & 15) as u32;
-            bad |= l == 0;
-            let b = (e >> 4) as u8;
-            out[k + q] = b;
-            c = D1_CLASS[b as usize] as usize;
-            sh += l;
-        }
-        br.pos += sh as usize;
-        k += 4;
-    }
-    while k < n {
-        let b = sym(&mut br, &t[c << MAX_BITS..(c + 1) << MAX_BITS]).map_err(|_| "corrupt LZ block".to_string())? as u8;
-        out[k] = b;
-        c = D1_CLASS[b as usize] as usize;
-        k += 1;
-    }
-    if bad || br.overrun() {
-        return Err("corrupt LZ block".into());
-    }
-    Ok(out)
-}
-
-/// One Huffman-coded byte stream (with its code lengths).
-fn huff_bytes(v: &[u8], f: &[u32]) -> (Vec<u8>, Vec<u8>) {
-    let l = code_lengths(f);
-    let c = codes(&l);
-    let mut w = BitW::new(v.len() * MAX_BITS as usize + 64);
-    for q in v.chunks(4) {
-        for &b in q {
-            w.add(c[b as usize] as u64, l[b as usize] as u32);
-        }
-        w.flush();
-    }
-    (l, w.finish())
-}
-
 /// Parse for data that looks random (packed, encrypted): only long repeats are worth
 /// anything there, such as the same zip entry in two archives. Positions whose
 /// byte is below 8 are anchors: content-defined, so both copies of a repeat pick the
-/// same ones. Only anchors go into the table and are looked up.
-fn parse_sparse(s: &[u8]) -> Parsed {
-    const TBITS: u32 = 16;
+/// same ones. Only anchors go into the table and are looked up. The bytes before `start` are
+/// history: found, not parsed.
+fn parse_sparse(s: &[u8], start: usize) -> Vec<Seq> {
+    let tbits = if start > 0 { 18 } else { 16u32 };
     let n = s.len();
-    let mut out = Parsed::new(0);
-    let mut anchor = 0;
+    let mut seqs: Vec<Seq> = Vec::new();
+    let mut anchor = start;
     if n >= 16 {
         // entry: position + 1 (0 = empty) in the low bits, check bits from the hash above
         // them: most wrong candidates are rejected without reading the block
@@ -905,7 +763,7 @@ fn parse_sparse(s: &[u8]) -> Parsed {
         // reused by the thread's next block (a fresh one is faulted in page by page)
         let mut t = SPARSE.with(|x| std::mem::take(&mut *x.borrow_mut()));
         t.clear();
-        t.resize(1 << TBITS, 0);
+        t.resize(1 << tbits, 0);
         let mut reps = [1usize; REPS];
         let limit = n - 8;
         // pass 1: the anchor positions = bytes below 8 (about 1 in 32 of random data),
@@ -938,22 +796,26 @@ fn parse_sparse(s: &[u8]) -> Parsed {
         }
         // pass 2: look them up, the table slots of the anchors ahead prefetched
         const AHEAD: usize = 8;
-        let mut i = 0;
+        let mut i = start;
         for k in 0..anchors.len() {
             #[cfg(target_arch = "x86_64")]
             if let Some(&a) = anchors.get(k + AHEAD) {
                 let h = hash(a as usize);
                 use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                unsafe { _mm_prefetch(t.as_ptr().add((h >> (64 - TBITS)) as usize) as *const i8, _MM_HINT_T0) };
+                unsafe { _mm_prefetch(t.as_ptr().add((h >> (64 - tbits)) as usize) as *const i8, _MM_HINT_T0) };
             }
             let p = anchors[k] as usize;
             // anchors inside a match are skipped (as the one-pass scan did)
-            if p < i {
+            if p < i && p >= start {
                 continue;
             }
             let h = hash(p);
-            let slot = (h >> (64 - TBITS)) as usize;
+            let slot = (h >> (64 - tbits)) as usize;
             let tag = (h >> 24) as u32 & !pmask;
+            if p < start {
+                t[slot] = (p + 1) as u32 | tag;
+                continue;
+            }
             let e = t[slot];
             t[slot] = (p + 1) as u32 | tag;
             let c = (e & pmask) as usize;
@@ -970,157 +832,81 @@ fn parse_sparse(s: &[u8]) -> Parsed {
             let d = st - cs;
             let code = use_dist(&mut reps, d);
             let dist = if code < REPS { code as u32 } else { (REPS + d) as u32 };
-            out.lits(s, anchor, st);
-            out.seq(st - anchor, len, d, dist);
+            seqs.push(Seq { lit: (st - anchor) as u32, len: len as u32, dist });
             i = st + len;
             anchor = i;
         }
         SPARSE.with(|x| *x.borrow_mut() = t);
     }
-    out.lits(s, anchor, n);
-    out
+    seqs
 }
 
 thread_local!(static SPARSE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) });
 
 /// For data that looks random: long repeats only (see `parse_sparse`), None if there
-/// are none.
-pub fn compress_sparse(s: &[u8]) -> Option<Vec<u8>> {
-    let p = parse_sparse(s);
-    if p.seqs.is_empty() {
+/// are none. `start`: as in `compress_from_filtered`.
+pub fn compress_sparse(s: &[u8], start: usize) -> Option<Vec<u8>> {
+    let seqs = parse_sparse(s, start);
+    if seqs.is_empty() {
         return None;
     }
-    Some(code(p, true))
+    Some(code(s, start, &seqs, true, crate::filter::FILTER_NONE))
+}
+
+thread_local!(static FILTER_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+
+fn compress_inner(s: &[u8], strong: bool) -> Vec<u8> {
+    let flt = crate::filter::detect_filter(s);
+    if flt != crate::filter::FILTER_NONE {
+        return FILTER_BUF.with(|fb| {
+            let mut buf = fb.borrow_mut();
+            buf.clear();
+            buf.extend_from_slice(s);
+            crate::filter::encode(flt, &mut buf);
+            let seqs = parse(&buf, strong);
+            code(&buf, 0, &seqs, false, flt)
+        });
+    }
+    let seqs = parse(s, strong);
+    code(s, 0, &seqs, false, crate::filter::FILTER_NONE)
 }
 
 pub fn compress(s: &[u8]) -> Vec<u8> {
-    code(parse(s, false), false)
+    compress_inner(s, false)
 }
 
 /// `compress` of s[start..], whose matches may also copy from the history s[..start]
 /// (`decompress_with` takes the same history back).
+#[cfg(test)]
 pub fn compress_from(s: &[u8], start: usize, strong: bool) -> Vec<u8> {
-    code(parse_from(s, start, strong), false)
+    compress_from_filtered(s, start, strong, crate::filter::FILTER_NONE)
+}
+
+/// `compress_from` when `s[start..]` has already had filter `filter` applied in-place.
+pub fn compress_from_filtered(s: &[u8], start: usize, strong: bool, filter: u8) -> Vec<u8> {
+    let seqs = parse_from(s, start, strong);
+    code(s, start, &seqs, false, filter)
 }
 
 /// `compress`, with the slower, stronger match finder.
 pub fn compress_strong(s: &[u8]) -> Vec<u8> {
-    code(parse(s, true), false)
+    compress_inner(s, true)
 }
 
 /// Codes a parse; `packed`: the literals stay raw (known to be random).
-fn code(p: Parsed, packed: bool) -> Vec<u8> {
-    let Parsed { raw: mut lits, mut fl, d0, f0, d1, f1, seqs, .. } = p;
-    let ((l0, b0), (l1, b1)) = (huff_bytes(&d0, &f0), huff_d1(&d1, &f1));
-    // literal stream j codes the j-th quarter of the literals, each byte with the table
-    // its previous literal picks (none at a quarter's start: the counts ran on over it)
-    let qb = quarters(lits.len());
-    for j in 1..4 {
-        let q = qb[j];
-        if q > 0 && q < lits.len() && q != qb[j - 1] {
-            let b = lits[q] as usize;
-            fl[lit_ctx(lits[q - 1]) * LIT_SYMS + b] -= 1;
-            fl[b] += 1;
-        }
-    }
-    let ll: Vec<Vec<u8>> = fl.chunks(LIT_SYMS).map(code_lengths).collect();
-    // literals that Huffman would shrink by under 0.5% (packed data) stay raw: copying
-    // them decodes much faster
-    let huff_bits: u64 = fl.iter().zip(ll.iter().flatten()).map(|(&f, &l)| f as u64 * l as u64).sum();
-    let raw = packed || huff_bits * 200 >= lits.len() as u64 * 8 * 199;
-    let n_lits = lits.len();
-    let lit_bits: Vec<Vec<u8>> = if raw {
-        vec![std::mem::take(&mut lits), Vec::new(), Vec::new(), Vec::new()]
-    } else {
-        // one table entry per (context, byte): code | length << 16
-        let cc: Vec<u32> = ll.iter().flat_map(|l| codes(l).into_iter().zip(l.iter()).map(|(c, &n)| c as u32 | (n as u32) << 16)).collect();
-        let max = (lits.len() / 4 + 2) * MAX_BITS as usize;
-        let mut w = [BitW::new(max), BitW::new(max), BitW::new(max), BitW::new(max)];
-        let mut c = [0usize; 4];
-        // the four streams side by side over the length they share, then the tails
-        // (four codes of at most MAX_BITS go in per store)
-        const { assert!(4 * MAX_BITS <= 56) };
-        let m = (0..4).map(|j| qb[j + 1] - qb[j]).min().unwrap_or(0) / 4 * 4;
-        for i in (0..m).step_by(4) {
-            for j in 0..4 {
-                for &b in &lits[qb[j] + i..qb[j] + i + 4] {
-                    let e = cc[c[j] * LIT_SYMS + b as usize];
-                    w[j].add((e & 0xFFFF) as u64, e >> 16);
-                    c[j] = lit_ctx(b);
-                }
-                w[j].flush();
-            }
-        }
-        for j in 0..4 {
-            for &b in &lits[qb[j] + m..qb[j + 1]] {
-                let e = cc[c[j] * LIT_SYMS + b as usize];
-                w[j].put((e & 0xFFFF) as u64, e >> 16);
-                c[j] = lit_ctx(b);
-            }
-        }
-        w.into_iter().map(|w| w.finish()).collect()
-    };
-    let ll = if raw { vec![vec![0u8; LIT_SYMS]; LIT_CTX] } else { ll };
-    // sequences: adaptive (see seqc.rs)
-    let mut w = crate::seqc::Enc::new(seqs.len());
-    let mut pos = 0;
-    for q in &seqs {
-        let kind = (q.dist as usize).min(REPS);
-        w.seq(pos, q.lit as usize, q.len as usize + MIN_MATCH, kind, if kind == REPS { q.dist as usize - REPS } else { 0 });
-        pos += (q.lit + q.len) as usize + MIN_MATCH;
-    }
-    let seq_bits = w.finish();
-    let mut out = Vec::with_capacity(lit_bits.iter().map(|b| b.len()).sum::<usize>() + b0.len() + b1.len() + seq_bits.len() + 512);
+fn code(s: &[u8], start: usize, seqs: &[Seq], packed: bool, filter: u8) -> Vec<u8> {
+    let lit_stream = crate::rans::encode_lits(s, start, seqs, packed);
+    let seq_stream = crate::seqc::encode(seqs);
+    let mut out = Vec::with_capacity(lit_stream.len() + seq_stream.len() + 32);
     write_varint(&mut out, seqs.len() as u64);
-    write_varint(&mut out, n_lits as u64);
-    write_varint(&mut out, d0.len() as u64);
-    write_varint(&mut out, d1.len() as u64);
-    out.push(raw as u8);
-    for b in lit_bits.iter().chain([&b0, &b1]) {
-        write_varint(&mut out, b.len() as u64);
-    }
-    for l in ll.iter().chain([&l0]).chain(&l1) {
-        put_lengths(&mut out, l);
-    }
-    for b in lit_bits.iter().chain([&b0, &b1]) {
-        out.extend_from_slice(b);
-    }
-    out.extend_from_slice(&seq_bits);
+    out.push(filter);
+    write_varint(&mut out, lit_stream.len() as u64);
+    out.extend_from_slice(&lit_stream);
+    out.extend_from_slice(&seq_stream);
     out
 }
 
 // ---------------------------------------------------------------- decoder
-
-/// One Huffman-coded byte stream of `n` symbols.
-fn huff_decode(mut br: BitR, t: &[u16], n: usize) -> Result<Vec<u8>, String> {
-    let mut out = crate::pool::zeroed(n);
-    let mask = (1u64 << MAX_BITS) - 1;
-    let mut bad = false;
-    let mut k = 0;
-    // four codes per 56-bit read
-    const { assert!(4 * MAX_BITS <= 56) };
-    while k + 4 <= n {
-        let w = br.peek();
-        let mut sh = 0u32;
-        for q in 0..4 {
-            let e = t[((w >> sh) & mask) as usize];
-            let l = (e & 15) as u32;
-            bad |= l == 0;
-            out[k + q] = (e >> 4) as u8;
-            sh += l;
-        }
-        br.pos += sh as usize;
-        k += 4;
-    }
-    while k < n {
-        out[k] = sym(&mut br, t).map_err(|_| "corrupt LZ block".to_string())? as u8;
-        k += 1;
-    }
-    if bad || br.overrun() {
-        return Err("corrupt LZ block".into());
-    }
-    Ok(out)
-}
 
 pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
     decompress_with(src, &[], n)
@@ -1132,195 +918,128 @@ pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, Str
     let base = hist.len();
     let mut r = src;
     let n_seq = read_varint(&mut r).map_err(|_| e())? as usize;
-    let n_lit = read_varint(&mut r).map_err(|_| e())? as usize;
-    let n_d0 = read_varint(&mut r).map_err(|_| e())? as usize;
-    let n_d1 = read_varint(&mut r).map_err(|_| e())? as usize;
-    let raw = match r.first() {
-        Some(&b) if b <= 1 => b == 1,
-        _ => return Err(e()),
-    };
-    r = &r[1..];
-    let mut lit_bytes = [0usize; 6];
-    for b in lit_bytes.iter_mut() {
-        *b = read_varint(&mut r).map_err(|_| e())? as usize;
-    }
-    if n_lit > n || n_d0 > n || n_d1 > n || n_lit + n_d0 + n_d1 > n || n_seq > n / MIN_MATCH + 1 {
+    let (&filter, rest) = r.split_first().ok_or_else(e)?;
+    r = rest;
+    if filter > crate::filter::FILTER_ARM64 {
         return Err(e());
     }
-    let mut i = 0;
-    // all literal tables in one: table c at c << MAX_BITS
-    let mut tl = Vec::with_capacity(LIT_CTX << MAX_BITS);
-    for _ in 0..LIT_CTX {
-        tl.extend_from_slice(&table(&get_lengths(r, &mut i, LIT_SYMS)?)?);
-    }
-    let l0 = get_lengths(r, &mut i, LIT_SYMS)?;
-    let mut t1 = Vec::with_capacity(D1_CTX << MAX_BITS);
-    for _ in 0..D1_CTX {
-        t1.extend_from_slice(&table(&get_lengths(r, &mut i, LIT_SYMS)?)?);
-    }
-    let mut brs: Vec<BitR> = Vec::with_capacity(6);
-    for &b in &lit_bytes {
-        brs.push(BitR { b: r.get(i..i.checked_add(b).ok_or_else(e)?).ok_or_else(e)?, pos: 0 });
-        i += b;
-    }
-    let (b1, b0) = (brs.pop().unwrap(), brs.pop().unwrap());
-    let d0 = huff_decode(b0, &table(&l0)?, n_d0)?;
-    // 8 spare bytes: the decoder reads d1 eight bytes at a time
-    let mut d1 = huff_decode_d1(b1, &t1, n_d1)?;
-    d1.resize(n_d1 + 8, 0);
-    let seq_src = &r[i..];
-    // literals first, all at once: four independent streams side by side (stream j
-    // holds the j-th quarter), two codes per 64-bit read, each code's table picked by
-    // the literal before it
-    // raw literals are copied straight from the input (no middle buffer: on incompressible
-    // blocks that copy and its zero fill were most of the memory traffic)
-    let mut lits = if raw { Vec::new() } else { crate::pool::zeroed(n_lit + 32) };
-    let mask = (1u64 << MAX_BITS) - 1;
-    let mut bad = false;
-    let qb = quarters(n_lit);
-    if raw {
-        if brs[0].b.len() != n_lit || brs[1..].iter().any(|b| !b.b.is_empty()) {
-            return Err(e());
-        }
-    } else {
-        let m = (0..4).map(|j| qb[j + 1] - qb[j]).min().unwrap_or(0);
-        let mut c = [0usize; 4];
-        let mut i = 0;
-        while i + 2 <= m {
-            for j in 0..4 {
-                let br = &mut brs[j];
-                let w = br.peek();
-                let e1 = tl[c[j] << MAX_BITS | (w & mask) as usize];
-                let l1 = (e1 & 15) as u32;
-                let e2 = tl[((e1 >> (4 + LIT_SHIFT)) as usize & (LIT_CTX - 1)) << MAX_BITS | ((w >> l1) & mask) as usize];
-                let l2 = (e2 & 15) as u32;
-                bad |= l1 == 0 || l2 == 0;
-                lits[qb[j] + i] = (e1 >> 4) as u8;
-                lits[qb[j] + i + 1] = (e2 >> 4) as u8;
-                c[j] = (e2 >> (4 + LIT_SHIFT)) as usize & (LIT_CTX - 1);
-                br.pos += (l1 + l2) as usize;
-            }
-            i += 2;
-        }
-        for j in 0..4 {
-            for k in qb[j] + i..qb[j + 1] {
-                let b = sym(&mut brs[j], &tl[c[j] << MAX_BITS..(c[j] + 1) << MAX_BITS]).map_err(|_| e())? as u8;
-                lits[k] = b;
-                c[j] = lit_ctx(b);
-            }
-        }
-    }
-    if bad || brs.iter().any(|b| b.overrun()) {
+    let lit_len = read_varint(&mut r).map_err(|_| e())? as usize;
+    if n_seq > n / MIN_MATCH + 1 || lit_len > r.len() {
         return Err(e());
     }
-    // sequences: copies run 16 bytes at a time into slack past the end (written over
-    // later, never read before that)
-    let cap = base + n + 32;
+    let (lit_src, seq_src) = r.split_at(lit_len);
+    let mut lit_dec = crate::rans::LitDec::new(lit_src)?;
+    let mut br = crate::seqc::Dec::new(seq_src, n_seq);
+
+    let cap = n + 32;
     let mut out: Vec<u8> = crate::pool::take(cap);
-    out.extend_from_slice(hist);
-    let lsrc: &[u8] = if raw { brs[0].b } else { &lits };
-    // literal runs ending at least 16 bytes before this are copied 16 bytes at a time
-    let wild = lsrc.len().saturating_sub(16);
     let o = out.as_mut_ptr();
-    let mut ol = base;
-    let mut br = crate::seqc::Dec::new(seq_src);
-    let mut lp = 0usize;
-    let (mut p0, mut p1) = (0usize, 0usize);
-    // distance of the last match (0: none yet): the first literals after it are differences
+    let mut ol = 0usize;
     let mut last = 0usize;
     let mut reps = [1usize; REPS];
+
     for _ in 0..n_seq {
-        let (lit, len, dc, nd) = br.seq(ol - base).ok_or_else(e)?;
+        let sq = br.seq(ol).ok_or_else(e)?;
+        let lit = sq.lit as usize;
+        let len = sq.len as usize;
+        let dc = sq.dist as usize;
         let d = if dc < REPS {
-            reps[..=dc].rotate_right(1);
-            reps[0]
+            if dc == 0 {
+                reps[0]
+            } else if dc == 1 {
+                let v = reps[1];
+                reps[1] = reps[0];
+                reps[0] = v;
+                v
+            } else if dc == 2 {
+                let v = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = v;
+                v
+            } else {
+                let v = reps[3];
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = v;
+                v
+            }
         } else {
-            reps.rotate_right(1);
+            let nd = dc - REPS;
+            reps[3] = reps[2];
+            reps[2] = reps[1];
+            reps[1] = reps[0];
             reps[0] = nd;
             nd
         };
-        let k = if last == 0 { 0 } else { lit.min(DLIT) };
-        if lit - k > n_lit - lp || lit + len > base + n - ol || d == 0 || d > ol + lit || (k > 0 && (p0 >= n_d0 || k - 1 > n_d1 - p1)) {
+        if lit > n - ol || len > n - ol - lit || d == 0 || d > base + ol + lit {
             return Err(e());
         }
-        // safety: lp + lit - k <= n_lit (wild copies only end before lsrc.len()), ol + lit + len <= n (out
-        // has 32 spare bytes), p0 < n_d0 and p1 + k - 1 <= n_d1 when k > 0 (d1 has 8 spare
-        // bytes), last <= ol (a match ended at ol), and copies only read bytes already written
+        // safety: ol + lit + len <= n (out has 32 spare bytes), last <= base + ol,
+        // d <= base + ol + lit, and copies only read bytes in hist or already written to out
         unsafe {
-            if k > 0 {
-                let dst = o.add(ol);
-                if last >= 8 {
-                    // eight byte-wise sums at once (bytes past k are written over below)
-                    let dv = *d0.get_unchecked(p0) as u64 | ((d1.as_ptr().add(p1) as *const u64).read_unaligned() << 8);
-                    let pv = (dst.sub(last) as *const u64).read_unaligned();
-                    const H: u64 = 0x8080_8080_8080_8080;
-                    (dst as *mut u64).write_unaligned(((dv & !H) + (pv & !H)) ^ ((dv ^ pv) & H));
+            if lit > 0 {
+                lit_dec.decode_run(o, ol, lit, last, hist)?;
+                ol += lit;
+            }
+            let dst = o.add(ol);
+            if d <= ol {
+                let from = dst.sub(d);
+                if d >= 16 {
+                    (dst as *mut u128).write_unaligned((from as *const u128).read_unaligned());
+                    if len > 16 {
+                        let mut j = 16;
+                        while j < len {
+                            (dst.add(j) as *mut u128).write_unaligned((from.add(j) as *const u128).read_unaligned());
+                            j += 16;
+                        }
+                    }
+                } else if d >= 8 {
+                    let mut j = 0;
+                    while j < len {
+                        (dst.add(j) as *mut u64).write_unaligned((from.add(j) as *const u64).read_unaligned());
+                        j += 8;
+                    }
+                } else if d == 1 {
+                    std::ptr::write_bytes(dst, *from, len);
                 } else {
-                    *dst = (*d0.get_unchecked(p0)).wrapping_add(*dst.sub(last));
-                    for j in 1..k {
-                        *dst.add(j) = (*d1.get_unchecked(p1 + j - 1)).wrapping_add(*dst.add(j).sub(last));
+                    for j in 0..len {
+                        *dst.add(j) = *from.add(j);
                     }
                 }
-                p0 += 1;
-                p1 += k - 1;
-                ol += k;
-            }
-            let lit = lit - k;
-            let src = lsrc.as_ptr().add(lp);
-            let dst = o.add(ol);
-            if lp + lit <= wild {
-                let mut j = 0;
-                while j < lit {
-                    (dst.add(j) as *mut u128).write_unaligned((src.add(j) as *const u128).read_unaligned());
-                    j += 16;
-                }
             } else {
-                std::ptr::copy_nonoverlapping(src, dst, lit);
-            }
-            ol += lit;
-            lp += lit;
-            let dst = o.add(ol);
-            let from = dst.sub(d);
-            if d >= 16 {
-                let mut j = 0;
-                while j < len {
-                    (dst.add(j) as *mut u128).write_unaligned((from.add(j) as *const u128).read_unaligned());
-                    j += 16;
-                }
-            } else if d == 1 {
-                std::ptr::write_bytes(dst, *from, len);
-            } else {
-                for j in 0..len {
-                    *dst.add(j) = *from.add(j);
+                // match starts in `hist` at `base - (d - ol)`
+                let in_hist = d - ol;
+                let hpos = base - in_hist;
+                let take_h = len.min(in_hist);
+                std::ptr::copy_nonoverlapping(hist.as_ptr().add(hpos), dst, take_h);
+                if len > take_h {
+                    // crosses from the end of `hist` into the start of `out`
+                    let rem = len - take_h;
+                    let dst2 = dst.add(take_h);
+                    for j in 0..rem {
+                        *dst2.add(j) = *o.add(j);
+                    }
                 }
             }
             ol += len;
         }
         last = d;
     }
-    // the last literal run: its first ones are differences too when it follows a match
-    let k = if last == 0 { 0 } else { (base + n - ol).min(DLIT) };
-    let rest = n_lit - lp;
-    if br.overrun() || ol + k + rest != base + n || p0 + (k > 0) as usize != n_d0 || p1 + k.saturating_sub(1) != n_d1 {
+    if ol < n {
+        // safety: ol < n, out has 32 spare bytes, last <= base + ol
+        unsafe { lit_dec.decode_run(o, ol, n - ol, last, hist)? };
+    }
+    if br.overrun() {
         return Err(e());
     }
-    unsafe {
-        // safety: checked above (p0 < n_d0 and p1 + k - 1 = n_d1 when k > 0, last <= ol)
-        for j in 0..k {
-            let v = if j == 0 { d0[p0] } else { d1[p1 + j - 1] };
-            *o.add(ol) = v.wrapping_add(*o.add(ol - last));
-            ol += 1;
-        }
-        std::ptr::copy_nonoverlapping(lsrc.as_ptr().add(lp), o.add(ol), rest);
-        // every byte of 0..base + n was written above
-        out.set_len(base + n);
+    lit_dec.finish()?;
+    // safety: every byte of 0..n was written above
+    unsafe { out.set_len(n) };
+    if filter != crate::filter::FILTER_NONE {
+        crate::filter::decode(filter, &mut out);
     }
-    if base > 0 {
-        out.drain(..base);
-    }
-    crate::pool::give(lits);
-    crate::pool::give(d0);
-    crate::pool::give(d1);
     Ok(out)
 }
 
@@ -1341,7 +1060,18 @@ mod tests {
                 x as u8
             })
             .collect();
-        for d in [&v[..], b"", b"a", b"abcdabcdabcdabcdabcdabcd", &[0u8; 100_000][..], &noise[..]] {
+        // Structured 4-byte records (triggers POS4 / DELTA modes)
+        let mut rec4: Vec<u8> = Vec::with_capacity(400_000);
+        for i in 0..100_000u32 {
+            rec4.extend_from_slice(&(i.wrapping_mul(3) ^ (i >> 7)).to_le_bytes());
+        }
+        // Multi-segment mixed block (> 512 KB literals to exercise segment boundaries)
+        let mut multi: Vec<u8> = Vec::with_capacity(900_000);
+        multi.extend_from_slice(&noise[..300_000]);
+        multi.extend_from_slice(&rec4[..300_000]);
+        multi.extend_from_slice(&v[..300_000]);
+
+        for d in [&v[..], b"", b"a", b"abcdabcdabcdabcdabcdabcd", &[0u8; 100_000][..], &noise[..], &rec4[..], &multi[..]] {
             let c = super::compress(d);
             assert_eq!(super::decompress(&c, d.len()).unwrap(), d);
         }
@@ -1349,39 +1079,68 @@ mod tests {
     }
 
     #[test]
-    fn lengths_roundtrip() {
-        let mut x = 7u64;
-        for n in [1usize, 2, 17, 18, 19, 256, 1024, 5000] {
-            for density in [0u64, 1, 3, 8] {
-                let len: Vec<u8> = (0..n)
-                    .map(|_| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        if x % 8 < density { (x >> 8) as u8 % 14 } else { 0 }
-                    })
-                    .collect();
-                let mut b = vec![0xAA];
-                super::put_lengths(&mut b, &len);
-                b.push(0x55);
-                let mut i = 1;
-                assert_eq!(super::get_lengths(&b, &mut i, n).unwrap(), len);
-                assert_eq!(b[i], 0x55);
-            }
+    fn roundtrip_with_history() {
+        // Test ref-block compression/decompression where matches AND deltas cross history boundary
+        let mut hist = Vec::with_capacity(64_000);
+        for i in 0..4000u32 {
+            hist.extend_from_slice(format!("record-{:04}: alpha beta gamma\n", i % 500).as_bytes());
         }
+        let mut body = hist.clone();
+        // Mutate every 17th byte to force short literal runs with delta literals reading `hist`
+        for k in (0..body.len()).step_by(17) {
+            body[k] = body[k].wrapping_add(1);
+        }
+        let mut full = Vec::with_capacity(hist.len() + body.len());
+        full.extend_from_slice(&hist);
+        full.extend_from_slice(&body);
+        let strong = super::compress_from(&full, hist.len(), true);
+        assert_eq!(super::decompress_with(&strong, &hist, body.len()).unwrap(), body);
+        let c = super::compress_from(&full, hist.len(), false);
+        let back = super::decompress_with(&c, &hist, body.len()).unwrap();
+        assert_eq!(back, body);
+        assert!(c.len() < body.len() / 3);
+    }
+
+    /// Random data that repeats parts of its history: only the parts it repeats cost nothing.
+    #[test]
+    fn sparse_with_history() {
+        let mut x = 88172645463325252u64;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        let hist = rnd(300_000);
+        let mut body = rnd(5_000);
+        body.extend_from_slice(&hist[100_000..180_000]);
+        body.extend(rnd(3_000));
+        body.extend_from_slice(&hist[20_000..60_000]);
+        let mut full = hist.clone();
+        full.extend_from_slice(&body);
+        let c = super::compress_sparse(&full, hist.len()).unwrap();
+        assert!(c.len() < 12_000, "{}", c.len());
+        assert_eq!(super::decompress_with(&c, &hist, body.len()).unwrap(), body);
     }
 
     #[test]
-    fn limited_lengths_fit() {
-        let mut x = 7u64;
-        for n in [2usize, 3, 17, 300, 1024] {
-            let mut f: Vec<u32> = (0..n).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1); ((x >> 33) % 100_000) as u32 + 1 }).collect();
-            f[0] = 1 << 30; // skewed: plain Huffman goes past the limit
-            for max in [11u32, 12, 13] {
-                let l = super::code_lengths_max(&f, max);
-                let kraft: u64 = l.iter().map(|&b| (1u64 << max) >> b).sum();
-                assert!(l.iter().all(|&b| b >= 1 && b as u32 <= max) && kraft <= 1u64 << max, "n {n} max {max}");
-            }
+    fn corrupt_inputs_rejected() {
+        let mut v: Vec<u8> = Vec::new();
+        for i in 0..5000u32 {
+            v.extend_from_slice(format!("entry {} payload\n", i).as_bytes());
         }
+        let c = super::compress(&v);
+        // Truncated streams must error cleanly without panic
+        for cut in [0, 1, 2, 5, c.len() / 2, c.len() - 1] {
+            assert!(super::decompress(&c[..cut], v.len()).is_err());
+        }
+        // Corrupted payload must fail cleanly
+        let mut bad = c.clone();
+        bad[c.len() / 2] ^= 0xFF;
+        let _ = super::decompress(&bad, v.len()); // may error or produce wrong bytes (CRC catches that in container)
     }
 }

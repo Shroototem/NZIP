@@ -51,13 +51,6 @@ pub fn take(cap: usize) -> Vec<u8> {
     }
 }
 
-/// A zero-filled buffer of `len` bytes.
-pub fn zeroed(len: usize) -> Vec<u8> {
-    let mut v = take(len);
-    v.resize(len, 0);
-    v
-}
-
 /// Hands a buffer back for reuse.
 pub fn give(v: Vec<u8>) {
     FREE.give(v);

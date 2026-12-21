@@ -311,6 +311,30 @@ pub fn raise_open_files() {
     }
 }
 
+/// Reads up to `buf.len()` bytes at `off` without moving a shared file position (stops at EOF).
+pub fn read_some_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        #[cfg(unix)]
+        let r = {
+            use std::os::unix::fs::FileExt;
+            f.read_at(&mut buf[done..], off + done as u64)
+        };
+        #[cfg(windows)]
+        let r = {
+            use std::os::windows::fs::FileExt;
+            f.seek_read(&mut buf[done..], off + done as u64)
+        };
+        match r {
+            Ok(0) => break,
+            Ok(k) => done += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
 /// Reads `buf.len()` bytes at `off` without moving a shared file position.
 pub fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -381,8 +405,9 @@ pub fn read_at_cached(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::R
         let v = IoVec { base: buf.as_mut_ptr(), len: buf.len() };
         // a read that may not wait for the disk is a memory copy: two at once already fill
         // the memory bus, and more only spin cores waiting on it (four times the CPU time
-        // for the same bytes with seven), cores the compressor wants
-        let _slot = Copying::take();
+        // for the same bytes with seven), cores the compressor wants. Small files (< 256 KB)
+        // are syscall-bound, not memory-bus bound, so they skip the throttle.
+        let _slot = (buf.len() >= 256 << 10).then(Copying::take);
         // safety: one iovec over `buf`, which outlives the call
         let n = unsafe { preadv2(f.as_raw_fd(), &v, 1, off as i64, RWF_NOWAIT) };
         drop(_slot);
@@ -570,3 +595,68 @@ pub fn term_width() -> Option<usize> {
     None
 }
 
+/// A file's or folder's permission bits, all of them (None where there are none).
+pub fn mode(m: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// Whether a file's `mode` can only be set once it is written and closed: writing clears
+/// the set-user and set-group bits, and a file its owner may not read cannot be copied from.
+pub fn late_mode(mode: u32) -> bool {
+    mode & 0o7000 != 0 || mode & 0o400 == 0
+}
+
+/// Opens (creates) `p` as `o` says with exactly the permission bits `mode`, whatever the
+/// umask (if `late_mode`: for the owner only, until `set_mode`). None: as the umask says.
+pub fn open_mode(o: &mut std::fs::OpenOptions, p: &std::path::Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let m = if late_mode(m) { 0o600 } else { m };
+        let f = o.mode(m).open(p)?;
+        if m & umask() != 0 && f.set_permissions(std::fs::Permissions::from_mode(m)).is_err() {
+            MODE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Ok(f);
+    }
+    let _ = mode;
+    o.open(p)
+}
+
+/// Gives `p` exactly the permission bits `mode` (nothing where there are none).
+pub fn set_mode(p: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let same = std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o7777 == mode);
+        if !same && std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).is_err() {
+            MODE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (p, mode);
+}
+
+/// Files and folders whose permissions could not be set (file systems without them).
+pub static MODE_FAILS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The process's umask, read once.
+#[cfg(unix)]
+fn umask() -> u32 {
+    unsafe extern "C" {
+        fn umask(m: u32) -> u32;
+    }
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // safety: it only sets the umask, which is put back at once (there is no plain read)
+    *M.get_or_init(|| unsafe {
+        let m = umask(0o077);
+        umask(m);
+        m & 0o777
+    })
+}

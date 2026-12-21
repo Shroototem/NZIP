@@ -5,6 +5,7 @@ mod codec;
 mod container;
 mod dedup;
 mod disk;
+mod filter;
 mod lz;
 mod outfile;
 mod par;
@@ -12,6 +13,7 @@ mod pool;
 #[cfg(feature = "tune")]
 mod prof;
 mod progress;
+mod rans;
 mod refs;
 mod seqc;
 mod sys;
@@ -199,9 +201,10 @@ fn run(a: Args) -> io::Result<()> {
                 let total: u64 = entries.iter().map(|e| e.size).sum();
                 let bar = progress::start("archiving", total, a.progress);
                 let plan = archive::Plan::default();
+                let mode = sys::mode(&std::fs::metadata(&input)?);
                 let (st, (dups, rep, more)) = std::thread::scope(|sc| {
                     let planner = crate::par::spawn_in(sc, "nz-plan", || archive::plan_folder(entries, opts.threads, &plan));
-                    let st = container::compress(&plan, FLAG_DIR, &mut out, &opts);
+                    let st = container::compress(&plan, FLAG_DIR, mode, &mut out, &opts);
                     if st.is_err() {
                         plan.stop();
                     }
@@ -220,9 +223,10 @@ fn run(a: Args) -> io::Result<()> {
                 st
             } else {
                 let f = File::open(&input)?;
-                let total = f.metadata()?.len();
+                let m = f.metadata()?;
+                let total = m.len();
                 let bar = progress::start("archiving", total, a.progress);
-                let st = container::compress(&container::FileSource(f, total), 0, &mut out, &opts)?;
+                let st = container::compress(&container::FileSource(f, total), 0, sys::mode(&m), &mut out, &opts)?;
                 drop(bar);
                 st
             };
@@ -264,25 +268,37 @@ fn run(a: Args) -> io::Result<()> {
                 if h.flags & FLAG_DIR != 0 {
                     let guard = outfile::OutDir::create(&out_path, a.force)?;
                     disk::watch(guard.temp_path());
-                    let mut u = archive::Unpacker::new(guard.temp_path(), a.threads);
+                    if h.mode.is_some() {
+                        // nobody else sees the files before their permissions are set
+                        sys::set_mode(guard.temp_path(), 0o700);
+                    }
+                    let mut u = archive::Unpacker::new(guard.temp_path(), a.threads, h.mode.is_some());
                     let n = container::decompress(&r, at, &h, &mut u, a.threads)?;
-                    let (copied, grown) = u.finish()?;
+                    let (copied, grown, late) = u.finish()?;
                     check_len(n, h.total)?;
                     guard.commit()?;
+                    archive::set_modes(&out_path, late, h.mode);
                     // output bytes: copied files and pieces count, bundles count packed
                     (n, copied as i64 - grown as i64)
                 } else {
-                    let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
+                    let (guard, file) = outfile::OutFile::create_as(&out_path, a.force, h.mode)?;
                     disk::watch(guard.temp_path());
                     let mut out = archive::FileSink::new(file);
                     let n = container::decompress(&r, at, &h, &mut out, a.threads)?;
                     out.finish()?;
                     check_len(n, h.total)?;
                     guard.commit()?;
+                    if let Some(m) = h.mode {
+                        sys::set_mode(&out_path, m);
+                    }
                     (n, 0)
                 }
             };
             drop(bar);
+            let fails = sys::MODE_FAILS.load(std::sync::atomic::Ordering::Relaxed);
+            if fails > 0 {
+                eprintln!("nzip: warning: the permissions of {fails} files or folders could not be set");
+            }
             if n != h.total {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("size mismatch: {n} != {}", h.total)));
             }
@@ -296,7 +312,7 @@ fn run(a: Args) -> io::Result<()> {
             let data = std::fs::read(&input)?;
             let t0 = Instant::now();
             let mut comp = Vec::new();
-            let st = container::compress(&data, 0, io::Cursor::new(&mut comp), &opts)?;
+            let st = container::compress(&data, 0, None, io::Cursor::new(&mut comp), &opts)?;
             let tc = t0.elapsed().as_micros();
             let t1 = Instant::now();
             let (h, at) = container::open(&comp)?;

@@ -1,9 +1,11 @@
 //! Archive format and the parallel block pipeline.
 //!
 //! ```text
-//! header : "NZIP" ver:u8 flags:u8 total_len:u64le block_size:varint window:varint
-//!          (total_len is written last: a folder's stream length is known only at the end)
-//! block  : kind:u8 raw_len:varint comp_len:varint crc32:u32le payload[comp_len]
+//! header : "NZIP" ver:u8 flags:u8 total_len:u64le window:u64le block_size:varint
+//!          [mode:varint, the permission bits, with FLAG_MODE]
+//!          (total_len and window, the farthest any block reaches back, are written last:
+//!          they are known only at the end)
+//! block  : kind:u8 raw_len:varint (1 or more) comp_len:varint crc32:u32le payload[comp_len]
 //! end    : kind = 0
 //! LZ payload   : lz stream (lz.rs)
 //! ref payload  : back:varint len:varint lz stream whose history is the stream bytes
@@ -21,8 +23,12 @@ use crate::par;
 use std::io::{self, Read, Seek, Write};
 
 pub const MAGIC: &[u8; 4] = b"NZIP";
-pub const VERSION: u8 = 20;
+pub const VERSION: u8 = 24;
+/// Oldest version that still unpacks (23: no permissions).
+const OLDEST: u8 = 23;
 pub const FLAG_DIR: u8 = 1;
+/// The archive keeps permissions: the packed file's or folder's follow in the header.
+const FLAG_MODE: u8 = 2;
 
 const KIND_END: u8 = 0;
 const KIND_STORED: u8 = 1;
@@ -34,7 +40,6 @@ const KIND_REF: u8 = 6;
 const KIND_SIDE: u8 = 10;
 /// Largest side record.
 const MAX_SIDE: usize = 1 << 30;
-
 
 pub struct Options {
     pub threads: usize,
@@ -97,10 +102,11 @@ struct Packed {
     crc: u32,
     data: Vec<u8>,
     note: &'static str,
+    ref_back: u64,
 }
 
 fn stored(data: &[u8], crc: u32, note: &'static str) -> Packed {
-    Packed { kind: KIND_STORED, raw_len: data.len(), crc, data: data.to_vec(), note }
+    Packed { kind: KIND_STORED, raw_len: data.len(), crc, data: data.to_vec(), note, ref_back: 0 }
 }
 
 /// CPU use (percent of the threads) under which blocks get the strong match finder.
@@ -148,8 +154,8 @@ fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
     // pay (the same zip entry twice), else it is stored at memcpy speed.
     let sample = &data[..data.len().min(1 << 20)];
     if entropy_milli(sample) > 7990 && entropy_milli(data) > 7990 {
-        if let Some(z) = crate::lz::compress_sparse(data).filter(|z| z.len() < data.len()) {
-            return Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: z, note: "repeats" };
+        if let Some(z) = crate::lz::compress_sparse(data, 0).filter(|z| z.len() < data.len()) {
+            return Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: z, note: "repeats", ref_back: 0 };
         }
         return stored(data, crc, "incompressible");
     }
@@ -157,20 +163,36 @@ fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
     if out.len() >= data.len() {
         return stored(data, crc, "expanded");
     }
-    Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: out, note: if strong { "lz strong" } else { "lz" } }
+    Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: out, note: if strong { "lz strong" } else { "lz" }, ref_back: 0 }
 }
 
-/// `pack_block` of `data` (stream offset `at`) with history `hist`, the stream bytes from
-/// `back` before it.
-fn pack_ref(mut hist: Vec<u8>, back: u64, data: &[u8], threads: usize, strong: bool) -> Packed {
-    let sample = &data[..data.len().min(1 << 20)];
-    if data.is_empty() || entropy_milli(sample) > 7990 {
+/// `pack_block` of `data` with history in `buf[..h]` (and `data` appended at `buf[h..]`).
+/// When `data` is linked x86-64 code and only a modest share of its anchors matched `hist`
+/// (`votes * 5 < n_an`), its branch filter runs on `buf[h..]`: the code then packs better,
+/// and the rest still matches the history.
+fn pack_ref_buf(buf: &mut Vec<u8>, h: usize, back: u64, data: &[u8], votes: u32, n_an: usize, threads: usize, strong: bool) -> Packed {
+    if data.is_empty() {
         return pack_block(data, threads, strong);
     }
     let crc = crate::codec::crc32_par(data, threads);
-    let h = hist.len();
-    hist.extend_from_slice(data);
-    let z = crate::lz::compress_from(&hist, h, strong);
+    buf.extend_from_slice(data);
+    let random = entropy_milli(&data[..data.len().min(1 << 20)]) > 7990 && entropy_milli(data) > 7990;
+    let flt = if !random && (votes as usize) * 5 < n_an {
+        crate::filter::detect_filter(data)
+    } else {
+        crate::filter::FILTER_NONE
+    };
+    if flt != crate::filter::FILTER_NONE {
+        crate::filter::encode(flt, &mut buf[h..]);
+    }
+    let z = if random {
+        match crate::lz::compress_sparse(buf, h) {
+            Some(z) => z,
+            None => return stored(data, crc, "incompressible"),
+        }
+    } else {
+        crate::lz::compress_from_filtered(buf, h, strong, flt)
+    };
     let mut out = Vec::with_capacity(z.len() + 12);
     write_varint(&mut out, back);
     write_varint(&mut out, h as u64);
@@ -178,7 +200,7 @@ fn pack_ref(mut hist: Vec<u8>, back: u64, data: &[u8], threads: usize, strong: b
     if out.len() >= data.len() {
         return stored(data, crc, "expanded");
     }
-    Packed { kind: KIND_REF, raw_len: data.len(), crc, data: out, note: if strong { "ref strong" } else { "ref" } }
+    Packed { kind: KIND_REF, raw_len: data.len(), crc, data: out, note: if strong { "ref strong" } else { "ref" }, ref_back: back }
 }
 
 pub struct Stats {
@@ -230,11 +252,9 @@ pub trait Sink: Write {
     fn side(&mut self, _: &[u8]) -> io::Result<()> {
         Err(bad("unexpected folder manifest"))
     }
-    /// A decoded block (owned, so a sink can keep it without copying).
-    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
-        let r = self.write_all(&d);
-        crate::pool::give(d);
-        r
+    /// A decoded block (shared ownership, so a sink or ring can keep it without copying).
+    fn block(&mut self, d: std::sync::Arc<crate::pool::Buf>) -> io::Result<()> {
+        self.write_all(&d)
     }
     /// Memory the sink may hold (blocks kept or queued), taken from the budget first.
     fn holds(&self) -> u64 {
@@ -246,7 +266,7 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     fn side(&mut self, d: &[u8]) -> io::Result<()> {
         (**self).side(d)
     }
-    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+    fn block(&mut self, d: std::sync::Arc<crate::pool::Buf>) -> io::Result<()> {
         (**self).block(d)
     }
     fn holds(&self) -> u64 {
@@ -256,6 +276,9 @@ impl<S: Sink + ?Sized> Sink for &mut S {
 /// testing: side records are checked (CRC) and dropped
 impl Sink for io::Sink {
     fn side(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn block(&mut self, _: std::sync::Arc<crate::pool::Buf>) -> io::Result<()> {
         Ok(())
     }
 }
@@ -297,7 +320,8 @@ impl Source for FileSource {
 }
 
 /// Compresses `input` into `out`; the header gets the stream length at the end.
-pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: W, o: &Options) -> io::Result<Stats> {
+/// `mode`: the packed file's or folder's own permission bits (None: none are kept).
+pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Option<u32>, mut out: W, o: &Options) -> io::Result<Stats> {
     let bs = BLOCK_SIZE;
     let threads = o.threads.max(1);
     // blocks in flight: limited by free RAM
@@ -305,12 +329,25 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
     let mut hdr = Vec::new();
     hdr.extend_from_slice(MAGIC);
     hdr.push(VERSION);
-    hdr.push(flags);
+    hdr.push(flags | if mode.is_some() { FLAG_MODE } else { 0 });
     let total_at = hdr.len() as u64;
     hdr.extend_from_slice(&[0; 8]); // the stream length, written at the end
+    hdr.extend_from_slice(&[0; 8]); // exact max reference back-distance used, written at the end
     write_varint(&mut hdr, bs as u64);
-    let window = crate::refs::window();
-    write_varint(&mut hdr, window);
+    if let Some(m) = mode {
+        write_varint(&mut hdr, m as u64);
+    }
+    let mut window = crate::refs::window();
+    // no ring and table for a stream too short to have references
+    if window > 0 {
+        if let Ok(Some(known_total)) = input.wait(0) {
+            if known_total <= 2 * crate::refs::min_gap() {
+                window = 0;
+            } else {
+                window = window.min(known_total);
+            }
+        }
+    }
     out.write_all(&hdr)?;
     let mut st = Stats { in_bytes: 0, out_bytes: hdr.len() as u64, blocks: 0, largest: 0 };
     // a preferred cut is taken once the block holds at least this much
@@ -359,18 +396,20 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                         data.push(KIND_STORED);
                         data.extend_from_slice(&m);
                     }
-                    let p = Packed { kind: KIND_SIDE, raw_len: m.len(), crc: crate::codec::crc32(&m), data, note: "manifest" };
+                    let p = Packed { kind: KIND_SIDE, raw_len: m.len(), crc: crate::codec::crc32(&m), data, note: "manifest", ref_back: 0 };
                     stm.out_bytes += put(out, &p)?;
                     next_side += 1;
                 }
                 Ok(())
             };
+            let mut max_back = 0u64;
             for (at, p) in rx {
                 sides(&mut out, Some(at + p.raw_len as u64), stm)?;
                 stm.out_bytes += put(&mut out, &p)?;
                 stm.in_bytes += p.raw_len as u64;
                 stm.blocks += 1;
                 stm.largest = stm.largest.max(p.raw_len as u64);
+                max_back = max_back.max(p.ref_back);
                 if verbose {
                     eprintln!("  block {:>4}: {:>11} -> {:>11} {}", stm.blocks, p.raw_len, p.data.len(), p.note);
                 }
@@ -379,9 +418,10 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
             sides(&mut out, None, stm)?;
             out.write_all(&[KIND_END])?;
             stm.out_bytes += 1;
-            // the stream length into the header
+            // the stream length and exact max reference window into the header
             out.seek(io::SeekFrom::Start(total_at))?;
             out.write_all(&stm.in_bytes.to_le_bytes())?;
+            out.write_all(&max_back.to_le_bytes())?;
             out.seek(io::SeekFrom::End(0))?;
             out.flush()
         });
@@ -434,8 +474,12 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                     2 => true,
                     _ => !tail && load.lock().unwrap().low(),
                 };
-                // one read buffer per thread, reused: a fresh one is faulted in page by page
-                thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+                // one read buffer and one ref assembly buffer per thread, reused: fresh ones
+                // would be faulted in page by page or reallocated on every ref block
+                thread_local! {
+                    static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static REF_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
                 // the block's bytes into the ring, then its turn to pick a reference
                 // (a block that cannot be read still takes both, so none waits on it)
                 // (reading, the ring and the pick run before the block takes its CPU token:
@@ -447,19 +491,29 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
                     #[cfg(feature = "tune")]
                     let t0 = std::time::Instant::now();
                     let an = crate::refs::anchors(b);
+                    let n_an = an.len();
                     #[cfg(feature = "tune")]
                     crate::refs::tick(0, t0);
-                    let pick = fd.pick(k, at, an);
-                    let hist = pick.map(|(s, e, _)| (ring.get(s, e, false), at - s));
-                    par::with_token(|| match hist {
-                        Some((h, back)) => pack_ref(h, back, b, threads, strong),
-                        None => pack_block(b, threads, strong),
-                    })
+                    let pick = fd.pick(k, at, at + b.len() as u64, an);
+                    match pick {
+                        Some((s, e, votes)) => REF_BUF.with(|rb| {
+                            let mut rb = rb.borrow_mut();
+                            let need = (e - s) as usize + b.len();
+                            rb.clear();
+                            if rb.capacity() < need {
+                                rb.reserve(need);
+                            }
+                            ring.get_into(s, e, false, &mut rb);
+                            let h = rb.len();
+                            par::with_token(|| pack_ref_buf(&mut rb, h, at - s, b, votes, n_an, threads, strong))
+                        }),
+                        None => par::with_token(|| pack_block(b, threads, strong)),
+                    }
                 };
                 let failed = |e: io::Error| -> io::Error {
                     if let Some((ring, fd)) = refs {
                         ring.put(at, &vec![0; want]);
-                        fd.pick(k, at, Vec::new());
+                        fd.pick(k, at, at + want as u64, Vec::new());
                     }
                     e
                 };
@@ -498,6 +552,8 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mut out: 
 }
 
 pub struct Header {
+    /// permission bits of the packed file or folder, if the archive keeps any
+    pub mode: Option<u32>,
     pub flags: u8,
     pub total: u64,
     pub block_size: u64,
@@ -512,19 +568,21 @@ pub fn read_header<R: Read>(r: &mut R) -> io::Result<Header> {
         return Err(bad("not an nzip archive"));
     }
     let ver = read_u8(r)?;
-    if ver != VERSION {
-        return Err(bad(&format!("archive version {ver} is not supported (this build reads {VERSION})")));
+    if !(OLDEST..=VERSION).contains(&ver) {
+        return Err(bad(&format!("archive version {ver} is not supported (this build reads {OLDEST} to {VERSION})")));
     }
     let flags = read_u8(r)?;
     let mut t = [0u8; 8];
     r.read_exact(&mut t)?;
     let total = u64::from_le_bytes(t);
+    r.read_exact(&mut t)?;
+    let window = u64::from_le_bytes(t);
     let block_size = read_varint(r)?;
-    let window = read_varint(r)?;
-    if window > 1 << 40 {
+    let mode = if flags & FLAG_MODE != 0 { Some(read_varint(r)?) } else { None };
+    if window > 1 << 40 || mode.is_some_and(|m| m > 0o7777) {
         return Err(bad("corrupt archive header"));
     }
-    Ok(Header { flags, total, block_size, window })
+    Ok(Header { mode: mode.map(|m| m as u32), flags, total, block_size, window })
 }
 
 /// Archive bytes readable at any offset, so every worker reads its own blocks.
@@ -597,7 +655,7 @@ fn unpack_side(b: &Raw<'_>) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn unpack_block(b: &Raw<'_>, p: u64, ring: Option<&crate::refs::Ring>, threads: usize) -> io::Result<Vec<u8>> {
+fn unpack_block(b: &Raw<'_>, p: u64, ring: Option<&crate::refs::DecRing>, threads: usize) -> io::Result<Vec<u8>> {
     let out = if b.kind == KIND_REF {
         // the stretch it copies from: within the window, wholly before the block
         let mut r = b.data;
@@ -632,11 +690,81 @@ pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, t
     let mut done = false;
     // stream offset of the next block, and the newest stream bytes for reference blocks
     let mut sp = 0u64;
-    let ring = (h.window > 0).then(|| crate::refs::Ring::new(h.window, (workers * 3 + 2) as u64 * bs as u64));
+    // Fast direct single-threaded path: avoids pipeline thread spawn, channel overhead,
+    // and per-block header pread syscalls (1 MiB read-ahead cache cuts syscalls ~10x).
+    if workers == 1 && h.window == 0 {
+        let mut rcache: Vec<u8> = Vec::new();
+        let mut rc_start = 0u64;
+        let mut rc_end = 0u64;
+        let ensure = |rcache: &mut Vec<u8>, rc_start: &mut u64, rc_end: &mut u64, off: u64, need: usize| -> io::Result<()> {
+            if off < *rc_start || off + need as u64 > *rc_end {
+                let fetch = (2 << 20).max(need as u64).min(size.saturating_sub(off)) as usize;
+                if fetch < need {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if rcache.len() < fetch {
+                    rcache.resize(fetch, 0);
+                }
+                input.read_at(off, &mut rcache[..fetch])?;
+                *rc_start = off;
+                *rc_end = off + fetch as u64;
+            }
+            Ok(())
+        };
+        while !done {
+            let n = (size.saturating_sub(at)).min(25) as usize;
+            ensure(&mut rcache, &mut rc_start, &mut rc_end, at, n)?;
+            let hs = (at - rc_start) as usize;
+            let mut r = &rcache[hs..hs + n];
+            let kind = read_u8(&mut r)?;
+            if kind == KIND_END {
+                break;
+            }
+            let raw_len = read_varint(&mut r)? as usize;
+            let comp_len = read_varint(&mut r)? as usize;
+            let max = if kind == KIND_SIDE { MAX_SIDE } else { bs.max(1) };
+            if raw_len > max || comp_len > raw_len + (1 << 16) || (raw_len == 0 && kind != KIND_SIDE) {
+                return Err(bad("corrupt block header"));
+            }
+            let mut c = [0u8; 4];
+            r.read_exact(&mut c)?;
+            let crc = u32::from_le_bytes(c);
+            let off = at + (n - r.len()) as u64;
+            at = off + comp_len as u64;
+            if at > size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            ensure(&mut rcache, &mut rc_start, &mut rc_end, off, comp_len)?;
+            let ds = (off - rc_start) as usize;
+            let data = &rcache[ds..ds + comp_len];
+            if kind == KIND_SIDE {
+                let d = unpack_side(&Raw { kind, raw_len, crc, data })?;
+                out.side(&d)?;
+            } else {
+                let d = unpack_block(&Raw { kind, raw_len, crc, data }, sp, None, 1)?;
+                sp += raw_len as u64;
+                written += d.len() as u64;
+                crate::progress::block(raw_len as u64, comp_len as u64);
+                out.block(crate::pool::Buf::new(d))?;
+            }
+        }
+        out.flush()?;
+        return Ok(written);
+    }
+    // When decoding an archive with cross-block references, spawn spare worker threads (still
+    // strictly capped to `workers` active CPU tokens!) so if a thread waits in `DecRing::get`
+    // and drops its token, another thread immediately decodes the next independent block.
+    let pool_workers = if h.window > 0 {
+        let want_extra = workers + (workers / 2).max(1);
+        want_extra.min((left / block_mem(bs)) as usize).max(workers)
+    } else {
+        workers
+    };
+    let ring = (h.window > 0).then(|| crate::refs::DecRing::new(h.window, (pool_workers * 3 + 2) as u64 * bs as u64));
     let ring = &ring;
     par::pipeline(
-        workers,
-        workers * 2,
+        pool_workers,
+        pool_workers * 2,
         true,
         || {
             if done {
@@ -655,7 +783,7 @@ pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, t
             let raw_len = read_varint(&mut r)? as usize;
             let comp_len = read_varint(&mut r)? as usize;
             let max = if kind == KIND_SIDE { MAX_SIDE } else { bs.max(1) };
-            if raw_len > max || comp_len > raw_len + (1 << 16) {
+            if raw_len > max || comp_len > raw_len + (1 << 16) || (raw_len == 0 && kind != KIND_SIDE) {
                 return Err(bad("corrupt block header"));
             }
             let mut c = [0u8; 4];
@@ -685,21 +813,22 @@ pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, t
                 let data = &mut buf[..comp_len];
                 if kind == KIND_SIDE {
                     input.read_at(off, data)?;
-                    return unpack_side(&Raw { kind, raw_len, crc, data }).map(|d| (true, d));
+                    return unpack_side(&Raw { kind, raw_len, crc, data }).map(|d| (true, crate::pool::Buf::new(d)));
                 }
                 let r = input.read_at(off, data).and_then(|_| unpack_block(&Raw { kind, raw_len, crc, data }, p, ring.as_ref(), threads));
-                // the ring takes every block, a failed one as zeros: none waits on it forever
+                let r = r.map(crate::pool::Buf::new);
+                // the ring takes every block (zero-copy Arc clone), a failed one as zeros: none waits on it forever
                 if let Some(g) = ring {
                     match &r {
-                        Ok(d) => g.put(p, d),
-                        Err(_) => g.put(p, &vec![0; raw_len]),
+                        Ok(d) => g.put(p, d.clone()),
+                        Err(_) => g.put(p, crate::pool::Buf::new(vec![0; raw_len])),
                     }
                 }
                 crate::progress::block(raw_len as u64, comp_len as u64);
                 r.map(|d| (false, d))
             })
         },
-        |r: io::Result<(bool, Vec<u8>)>| {
+        |r: io::Result<(bool, std::sync::Arc<crate::pool::Buf>)>| {
             let (side, d) = r?;
             if side {
                 out.side(&d)?;

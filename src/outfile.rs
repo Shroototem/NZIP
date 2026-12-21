@@ -54,12 +54,17 @@ pub struct OutFile {
 
 impl OutFile {
     pub fn create(dest: &Path, force: bool) -> io::Result<(OutFile, File)> {
+        OutFile::create_as(dest, force, None)
+    }
+
+    /// `create` with permission bits `mode` (see `sys::open_mode`).
+    pub fn create_as(dest: &Path, force: bool, mode: Option<u32>) -> io::Result<(OutFile, File)> {
         if !force && dest.exists() {
             return Err(exists_err(dest));
         }
         for k in 0..1000 {
             let tmp = temp_name(dest, k);
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            match crate::sys::open_mode(OpenOptions::new().write(true).create_new(true), &tmp, mode) {
                 Ok(f) => {
                     register(&tmp, false);
                     return Ok((OutFile { tmp, dest: dest.to_path_buf(), force, done: false }, f));

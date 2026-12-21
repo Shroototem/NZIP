@@ -32,7 +32,7 @@ Long options also take `--name=VALUE`.
 ## How it works
 
 ```
-folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + Huffman / range coder ─► archive
+folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + rANS / range coder ─► archive
 ```
 
 1. **Planning.** Folders are ordered by extension and file name and planned in rounds
@@ -41,20 +41,23 @@ folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + 
    (rebuilt programs, copies of a library) are stored as copies (content-defined chunks,
    confirmed byte by byte, near or far) and rebuilt from the files already unpacked.
    Blocks are filled with whole files and cut where the file type changes.
-2. **LZ.** Each 4 MB block is parsed by a hash-chain-free match finder (5- and 8-byte
-   hashes with check bits, three repeat distances, two lazy steps) on its own core.
+2. **LZ.** Each 4 MB block is parsed by a hash-chain-free match finder (4- and 8-byte
+   hashes with check bits, four repeat distances, two lazy steps) on its own core. A block
+   that lines up with an earlier stretch of the data may copy from it too, and program
+   code (x86, ARM64) gets its jump addresses made absolute where that helps.
 3. **Coding.** Matches (literal run, repeat or new distance, length) are coded bit by bit
    with a range coder whose probabilities adapt as the block goes, in contexts of the
    previous match, its literal run and the position in the data (fixed-size records line
-   up); literals use Huffman tables picked by the previous byte, and the first literals
-   after a match are coded as differences from the byte the match pointed at. Four
-   literal streams decode side by side.
+   up); literals use rANS with contexts picked per segment (the previous byte, the position,
+   or the difference from the byte the last match pointed at).
 4. **Random-looking data** (JPEG, MP4, deflated zip entries) is scanned only for long
    repeats (the same zip entry in two jars) and otherwise stored at memcpy speed.
 
 ## Correct on every machine
 
 * Output depends only on the data, never on the thread count or timing.
+* Files and folders get back all their permission bits, whatever the umask (Linux, macOS;
+  dates, owners and symbolic links are not kept).
 * Every block carries a CRC-32; a corrupt archive is reported, never unpacked silently.
 * About 3x the block size of RAM per block in flight; with less RAM fewer blocks run at
   once and the bytes are the same.

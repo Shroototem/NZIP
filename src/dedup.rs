@@ -380,7 +380,7 @@ fn push_copy(segs: &mut Vec<Seg>, src: usize, off: u64, len: u64) {
 }
 
 /// Files a copy-checking job keeps open at once.
-const OPEN_PER_JOB: usize = 4;
+const OPEN_PER_JOB: usize = 16;
 
 /// Index shards (a power of two).
 const SHARDS: usize = 64;
@@ -573,12 +573,29 @@ impl Dedup {
             groups.push(&order[g0..]);
         }
         // bytes [off, off + len) of entry `e` if this round holds them in memory
+        // (`round` is ordered by entry index and offset, so binary search finds it in O(log n))
         let in_round = |e: usize, off: u64, len: u64| -> Option<&[u8]> {
-            round.iter().zip(data).find(|((x, _, o, l), _)| *x == e && *o <= off && off + len <= o + l).map(|((_, _, o, _), d)| &d[(off - o) as usize..(off - o + len) as usize])
+            let mut k = round.partition_point(|x| x.0 < e);
+            while k < round.len() && round[k].0 == e {
+                let (_, _, o, l) = round[k];
+                if o <= off && off + len <= o + l {
+                    return Some(&data[k][(off - o) as usize..(off - o + len) as usize]);
+                }
+                k += 1;
+            }
+            None
         };
         let ok: Vec<Result<Vec<bool>, (usize, io::Error)>> = crate::par::map(&groups, threads, |g| {
             let mut open: HashMap<usize, File> = HashMap::new();
             let mut scratch = vec![0u8; 1 << 20];
+            // Small read-ahead buffer for tiny copies from earlier rounds: items are sorted by
+            // (src, off), so nearby copies from the same file hit this buffer instead of doing
+            // one pread syscall per ~300-byte copy.
+            const CBUF: usize = 64 << 10;
+            let mut cbuf = vec![0u8; CBUF];
+            let mut csrc: usize = usize::MAX;
+            let mut coff: u64 = 0;
+            let mut clen: usize = 0;
             let mut cache = crate::unity::SharedView { shared: blocks.clone(), packed: Vec::new() };
             let mut r = Vec::with_capacity(g.len());
             for &it in g.iter() {
@@ -598,6 +615,21 @@ impl Dedup {
                         }
                         match packed.get(&src) {
                             Some(m) => same_unp(own, m, &open[&src], off, &mut scratch, &mut cache).map_err(|x| (fi, x))?,
+                            None if len <= CBUF as u64 => {
+                                if csrc == src && off >= coff && off + len <= coff + clen as u64 {
+                                    let s0 = (off - coff) as usize;
+                                    cbuf[s0..s0 + len as usize] == *own
+                                } else {
+                                    let n = read_some_at(&open[&src], &mut cbuf, off).map_err(|x| (fi, x))?;
+                                    csrc = src;
+                                    coff = off;
+                                    clen = n;
+                                    if n < len as usize {
+                                        return Err((fi, io::ErrorKind::UnexpectedEof.into()));
+                                    }
+                                    cbuf[..len as usize] == *own
+                                }
+                            }
                             None => same_at(own, &open[&src], off, &mut scratch).map_err(|x| (fi, x))?,
                         }
                     }
@@ -654,6 +686,11 @@ fn same_unp(a: &[u8], m: &crate::unity::Map, b: &File, off: u64, buf: &mut [u8],
         done += k;
     }
     Ok(true)
+}
+
+/// Reads up to `buf.len()` bytes at `off` (stops at EOF).
+fn read_some_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+    crate::sys::read_some_at(f, buf, off)
 }
 
 /// Compares `a` with the same number of bytes at `off` of `b`.

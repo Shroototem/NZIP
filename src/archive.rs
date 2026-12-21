@@ -26,6 +26,8 @@
 //!            pieces (as kind 3, over its stream bytes; no copies from itself). Unpacking
 //!            packs the blocks again. Copies from it are of its stream bytes (read back
 //!            by unpacking its blocks again); a duplicate of it copies the file.
+//!   bit 7 of a kind (not 4): permission bits:varint come after the path; without it they
+//!            are 0644 (folder: 0755), if the archive keeps permissions (see the header)
 //! ```
 
 use crate::container::{read_varint, write_varint};
@@ -39,9 +41,30 @@ use std::sync::{Arc, Mutex};
 
 use crate::pool::Buf;
 
+/// Bit of an entry's kind byte: its permission bits follow the path.
+const MODE: u8 = 0x80;
+
+/// The permission bits most files (folders) have: not stored.
+fn usual_mode(dir: bool) -> u32 {
+    if dir { 0o755 } else { 0o644 }
+}
+
+/// An entry's kind, path and permissions.
+fn put_head(m: &mut Vec<u8>, kind: u8, e: &Entry) {
+    let own = e.mode != usual_mode(e.dir);
+    m.push(kind | if own { MODE } else { 0 });
+    write_varint(m, e.rel.len() as u64);
+    m.extend_from_slice(e.rel.as_bytes());
+    if own {
+        write_varint(m, e.mode as u64);
+    }
+}
+
 pub struct Entry {
     pub rel: String,
     pub dir: bool,
+    /// permission bits
+    pub mode: u32,
     pub size: u64,
     pub path: PathBuf,
 }
@@ -54,11 +77,11 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     // folders are listed on several threads: on a cold disk each listing waits for it, and
     // one thread walking a big tree left the disk nearly idle
     struct Walk {
-        dirs: Vec<PathBuf>,
+        dirs: Vec<(PathBuf, String)>,
         busy: usize,
         err: Option<io::Error>,
     }
-    let q = Mutex::new(Walk { dirs: vec![root.to_path_buf()], busy: 0, err: None });
+    let q = Mutex::new(Walk { dirs: vec![(root.to_path_buf(), String::new())], busy: 0, err: None });
     let cv = std::sync::Condvar::new();
     let n = crate::sys::cpus().clamp(1, 32);
     let parts: Vec<Vec<Entry>> = std::thread::scope(|sc| {
@@ -67,7 +90,7 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
                 crate::par::spawn_in(sc, "nz-scan", || {
                         let mut out = Vec::new();
                         loop {
-                            let d = {
+                            let (d, rel_d) = {
                                 let mut g = q.lock().unwrap();
                                 loop {
                                     if g.err.is_some() {
@@ -84,16 +107,25 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
                                 }
                             };
                             let mut sub = Vec::new();
-                            let r = list_dir(root, &d, &skip, &mut out, &mut sub);
+                            let r = list_dir(&d, &rel_d, &skip, &mut out, &mut sub);
                             let mut g = q.lock().unwrap();
                             g.busy -= 1;
+                            let added = sub.len();
                             match r {
                                 Ok(()) => g.dirs.extend(sub),
                                 Err(e) => {
                                     g.err.get_or_insert(e);
                                 }
                             }
-                            cv.notify_all();
+                            let done_or_err = g.err.is_some() || (g.busy == 0 && g.dirs.is_empty());
+                            drop(g);
+                            if done_or_err || added >= 4 {
+                                cv.notify_all();
+                            } else {
+                                for _ in 0..added {
+                                    cv.notify_one();
+                                }
+                            }
                         }
                     })
             })
@@ -115,23 +147,31 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
 }
 
 /// One folder's entries into `out`, its subfolders into `sub` (see `scan`).
-fn list_dir(root: &Path, d: &Path, skip: &Option<(std::ffi::OsString, PathBuf)>, out: &mut Vec<Entry>, sub: &mut Vec<PathBuf>) -> io::Result<()> {
+fn list_dir(d: &Path, rel_d: &str, skip: &Option<(std::ffi::OsString, PathBuf)>, out: &mut Vec<Entry>, sub: &mut Vec<(PathBuf, String)>) -> io::Result<()> {
     for e in fs::read_dir(d)? {
         let e = e?;
         let p = e.path();
         let ft = e.file_type()?;
-        let rel = p.strip_prefix(root).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+        let fname = e.file_name();
+        let fname_s = fname.to_string_lossy();
+        let mut rel = String::with_capacity(rel_d.len() + 1 + fname_s.len());
+        if !rel_d.is_empty() {
+            rel.push_str(rel_d);
+            rel.push('/');
+        }
+        rel.push_str(&fname_s);
         if ft.is_dir() {
-            out.push(Entry { rel, dir: true, size: 0, path: p.clone() });
-            sub.push(p);
+            sub.push((p.clone(), rel.clone()));
+            let mode = crate::sys::mode(&e.metadata()?).unwrap_or(usual_mode(true));
+            out.push(Entry { rel, dir: true, mode, size: 0, path: p });
         } else if ft.is_file() {
             if let Some((name, canon)) = skip {
-                if e.file_name() == *name && fs::canonicalize(&p).ok().as_ref() == Some(canon) {
+                if fname == *name && fs::canonicalize(&p).ok().as_ref() == Some(canon) {
                     continue;
                 }
             }
-            let size = e.metadata()?.len();
-            out.push(Entry { rel, dir: false, size, path: p });
+            let m = e.metadata()?;
+            out.push(Entry { rel, dir: false, mode: crate::sys::mode(&m).unwrap_or(usual_mode(false)), size: m.len(), path: p });
         }
         // symlinks and special files are skipped
     }
@@ -144,9 +184,8 @@ fn manifest(entries: &[Entry], dup: &[Option<usize>], segs: &[Option<Vec<Seg>>],
     let mut m = Vec::new();
     write_varint(&mut m, (b - a) as u64);
     for (i, e) in entries.iter().enumerate().take(b).skip(a) {
-        m.push(if e.dir { 1 } else if dup[i].is_some() { 2 } else if maps[i].is_some() { 5 } else if segs[i].is_some() { 3 } else { 0 });
-        write_varint(&mut m, e.rel.len() as u64);
-        m.extend_from_slice(e.rel.as_bytes());
+        let kind = if e.dir { 1 } else if dup[i].is_some() { 2 } else if maps[i].is_some() { 5 } else if segs[i].is_some() { 3 } else { 0 };
+        put_head(&mut m, kind, e);
         match (e.dir, dup[i]) {
             (true, _) => {}
             (false, Some(k)) => write_varint(&mut m, k as u64),
@@ -187,9 +226,7 @@ fn manifest_part(i: usize, e: &Entry, off: u64, len: u64, segs: &Option<Vec<Seg>
     let mut m = Vec::new();
     write_varint(&mut m, 1);
     if off == 0 {
-        m.push(3);
-        write_varint(&mut m, e.rel.len() as u64);
-        m.extend_from_slice(e.rel.as_bytes());
+        put_head(&mut m, 3, e);
         write_varint(&mut m, e.size);
     } else {
         m.push(4);
@@ -871,10 +908,11 @@ fn load(entries: &[Entry], at: &[(usize, u64, u64, usize)], total: usize) -> io:
     let missed = AtomicBool::new(false);
     let err: Mutex<Option<io::Error>> = Mutex::new(None);
     // reading waits for the disk, not a core: no CPU tokens (with the tokens all taken by
-    // packing, a round was read one piece at a time), and as many reads in flight as the
-    // read-ahead keeps (more only fought the planner for memory bandwidth when the bytes
-    // were in the page cache already)
-    crate::par::for_chunks_io(parts, crate::sys::cpus().min(READ_AHEAD_THREADS), |j, sl| {
+    // packing, a round was read one piece at a time). For rounds of many small files, use
+    // more threads to parallelize open/read syscalls; for big files, cap at READ_AHEAD_THREADS
+    // so page-cache copies do not saturate the memory bus.
+    let io_threads = if parts.len() > 256 { crate::sys::cpus().min(16) } else { crate::sys::cpus().min(READ_AHEAD_THREADS) };
+    crate::par::for_chunks_io(parts, io_threads, |j, sl| {
         let (i, off) = jobs[j];
         let p = &entries[i].path;
         match File::open(p).and_then(|f| crate::sys::read_at_cached(&f, sl, off)) {
@@ -1349,6 +1387,8 @@ struct Pend {
 struct Seen {
     src: Arc<Src>,
     kind: u8,
+    /// permission bits, if the archive keeps them
+    mode: Option<u32>,
     size: u64,
     /// layout of an unpacked bundle (kind 5)
     map: Option<Arc<crate::unity::Map>>,
@@ -1529,17 +1569,18 @@ impl Job {
 struct Target {
     path: PathBuf,
     dir: bool,
+    mode: Option<u32>,
     file: std::sync::OnceLock<File>,
     making: Mutex<()>,
 }
 
 impl Target {
-    fn new(path: PathBuf, dir: bool) -> Arc<Target> {
-        Arc::new(Target { path, dir, file: std::sync::OnceLock::new(), making: Mutex::new(()) })
+    fn new(path: PathBuf, dir: bool, mode: Option<u32>) -> Arc<Target> {
+        Arc::new(Target { path, dir, mode, file: std::sync::OnceLock::new(), making: Mutex::new(()) })
     }
 
     fn open(f: File) -> Arc<Target> {
-        Arc::new(Target { path: PathBuf::new(), dir: false, file: std::sync::OnceLock::from(f), making: Mutex::new(()) })
+        Arc::new(Target { path: PathBuf::new(), dir: false, mode: None, file: std::sync::OnceLock::from(f), making: Mutex::new(()) })
     }
 
     /// The open file, created on first use (a folder: created, None).
@@ -1555,12 +1596,13 @@ impl Target {
         if let Some(f) = self.file.get() {
             return Ok(Some(f));
         }
-        let f = match File::create(&self.path) {
+        let create = || crate::sys::open_mode(File::options().write(true).create(true).truncate(true), &self.path, self.mode);
+        let f = match create() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(d) = self.path.parent() {
                     fs::create_dir_all(d)?;
                 }
-                File::create(&self.path)?
+                create()?
             }
             r => r?,
         };
@@ -1873,10 +1915,10 @@ impl crate::container::Sink for FileSink {
         FILE_QUEUE + crate::container::BLOCK_SIZE as u64
     }
 
-    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+    fn block(&mut self, d: Arc<Buf>) -> io::Result<()> {
         self.w.check()?;
         let len = d.len();
-        let job = Job { t: self.t.clone(), pending: self.pending.clone(), off: self.at, list: vec![WPiece::Mem(Buf::new(d), 0, len)] };
+        let job = Job { t: self.t.clone(), pending: self.pending.clone(), off: self.at, list: vec![WPiece::Mem(d, 0, len)] };
         self.w.send(0, job)?;
         self.at += len as u64;
         Ok(())
@@ -1885,7 +1927,7 @@ impl crate::container::Sink for FileSink {
 
 impl Write for FileSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        crate::container::Sink::block(self, buf.to_vec())?;
+        crate::container::Sink::block(self, Buf::new(buf.to_vec()))?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -1927,6 +1969,9 @@ pub struct Unpacker {
     grown: u64,
     /// every entry so far (duplicates and copies point back at these)
     seen: Vec<Seen>,
+    /// whether the archive keeps permissions, and those that can only be set at the very end
+    modes: bool,
+    late: Vec<(PathBuf, u32)>,
     /// rounds read so far
     rounds: usize,
     /// a file whose pieces go on in the next round: (entry, its bytes covered so far)
@@ -1950,7 +1995,8 @@ pub struct Unpacker {
 }
 
 impl Unpacker {
-    pub fn new(root: &Path, threads: usize) -> Unpacker {
+    /// `modes`: the archive keeps permissions.
+    pub fn new(root: &Path, threads: usize, modes: bool) -> Unpacker {
         let budget = crate::sys::mem_budget();
         let win = dev_mb("NZ_WIN", (budget / 16).clamp(16 << 20, 256 << 20)) as usize;
         let cap = dev_mb("NZ_CAP", (budget / 16).clamp(16 << 20, 256 << 20));
@@ -1961,6 +2007,8 @@ impl Unpacker {
             copied: 0,
             grown: 0,
             seen: Vec::new(),
+            modes,
+            late: Vec::new(),
             rounds: 0,
             more: None,
             runs: VecDeque::new(),
@@ -1985,6 +2033,11 @@ impl Unpacker {
         for j in 0..n {
             let mut k = [0u8];
             r.read_exact(&mut k)?;
+            let own_mode = k[0] & MODE != 0;
+            k[0] &= !MODE;
+            if own_mode && k[0] == 4 {
+                return Err(bad("bad entry kind"));
+            }
             if self.more.is_some() != (j == 0 && k[0] == 4) {
                 return Err(bad("a file's pieces do not go on where they should"));
             }
@@ -2015,6 +2068,15 @@ impl Unpacker {
             r.read_exact(&mut name)?;
             let rel = String::from_utf8(name).map_err(|_| bad("bad path"))?;
             let p = safe_join(&self.root, &rel)?;
+            let dir = k[0] == 1;
+            let m = if own_mode { read_varint(&mut r)? } else { usual_mode(dir) as u64 };
+            if m > 0o7777 {
+                return Err(bad("bad permissions in archive"));
+            }
+            let mode = self.modes.then_some(m as u32);
+            if let Some(m) = mode.filter(|&m| dir || crate::sys::late_mode(m)) {
+                self.late.push((PathBuf::from(&rel), m));
+            }
             let me = self.seen.len();
             let seen = &self.seen;
             let more = self.more;
@@ -2026,7 +2088,7 @@ impl Unpacker {
             let mut map = None;
             let size = match k[0] {
                 1 => {
-                    let job = Job { t: Target::new(p.clone(), true), pending: Arc::new(Pend::default()), off: 0, list: Vec::new() };
+                    let job = Job { t: Target::new(p.clone(), true, None), pending: Arc::new(Pend::default()), off: 0, list: Vec::new() };
                     self.w.send(self.w.pick(), job)?;
                     0
                 }
@@ -2078,7 +2140,7 @@ impl Unpacker {
                 self.files.push_back((me, parts));
             }
             let src = Arc::new(Src { path: p, pending: Arc::new(Pend::default()) });
-            self.seen.push(Seen { src, kind: k[0], size, map, start: u64::MAX });
+            self.seen.push(Seen { src, kind: k[0], mode, size, map, start: u64::MAX });
         }
         Ok(())
     }
@@ -2296,7 +2358,7 @@ impl Unpacker {
     fn open_next(&mut self) -> io::Result<()> {
         while self.cur.is_none() {
             let Some((i, parts)) = self.files.pop_front() else { return Ok(()) };
-            let f = Target::new(self.seen[i].src.path.clone(), false);
+            let f = Target::new(self.seen[i].src.path.clone(), false, self.seen[i].mode);
             self.seen[i].start = self.pos;
             let w = self.w.pick();
             if parts.is_empty() {
@@ -2312,8 +2374,9 @@ impl Unpacker {
     }
 
     /// Ends unpacking; returns the bytes written by copying (not decoded from the stream)
-    /// and the bytes unpacked bundles had more in the stream than in their files.
-    pub fn finish(mut self) -> io::Result<(u64, u64)> {
+    /// and the bytes unpacked bundles had more in the stream than in their files, and the
+    /// permissions for `set_modes` once the folder is in its place.
+    pub fn finish(mut self) -> io::Result<(u64, u64, Vec<(PathBuf, u32)>)> {
         if self.rounds == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "missing folder manifest"));
         }
@@ -2325,7 +2388,19 @@ impl Unpacker {
         self.held.clear();
         self.w.stop();
         self.w.check()?;
-        Ok((self.copied, self.grown))
+        Ok((self.copied, self.grown, self.late))
+    }
+}
+
+/// Sets the permissions `finish` left (of folders: files still had to go into them) under
+/// `root`, and its own; what lies inside a folder before the folder.
+pub fn set_modes(root: &Path, mut late: Vec<(PathBuf, u32)>, own: Option<u32>) {
+    late.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (p, m) in &late {
+        crate::sys::set_mode(&root.join(p), *m);
+    }
+    if let Some(m) = own {
+        crate::sys::set_mode(root, m);
     }
 }
 
@@ -2340,9 +2415,8 @@ impl crate::container::Sink for Unpacker {
         self.win as u64 + self.cap + 2 * crate::container::BLOCK_SIZE as u64
     }
 
-    fn block(&mut self, d: Vec<u8>) -> io::Result<()> {
+    fn block(&mut self, d: Arc<Buf>) -> io::Result<()> {
         self.w.check()?;
-        let d = Buf::new(d);
         let id = self.ids;
         self.ids += 1;
         let mut i = 0;
@@ -2373,10 +2447,91 @@ impl crate::container::Sink for Unpacker {
 
 impl Write for Unpacker {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        crate::container::Sink::block(self, buf.to_vec())?;
+        crate::container::Sink::block(self, Buf::new(buf.to_vec()))?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every permission bit comes back, for every way a file is stored: plain, empty, a
+    /// duplicate whose bits differ from the original's, in pieces, too big for a round; and
+    /// for folders nobody may write into.
+    #[test]
+    fn permissions_survive() {
+        let root = std::env::temp_dir().join(format!("nzip-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("in"), root.join("out"));
+        fs::create_dir_all(src.join("sub/locked/deep")).unwrap();
+        let mut x = 88172645463325252u64;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        let base = rnd(3 << 20);
+        let mut near = base.clone();
+        near[1 << 20] ^= 1;
+        let files: Vec<(&str, Vec<u8>, u32)> = vec![
+            ("a.sh", b"#!/bin/sh\necho hi\n".to_vec(), 0o755),
+            ("b.txt", b"plain".to_vec(), 0o644),
+            ("all.txt", b"open to all".to_vec(), 0o777),
+            ("group.txt", b"group writes".to_vec(), 0o664),
+            ("suid", b"set-user".to_vec(), 0o4755),
+            ("empty", Vec::new(), 0o711),
+            ("empty.no", Vec::new(), 0o600),
+            ("dup1.bin", base.clone(), 0o444),
+            ("dup2.bin", base.clone(), 0o2750),
+            ("sub/locked/dup3.bin", base, 0o640),
+            ("sub/locked/deep/near.bin", near, 0o500),
+            ("sub/big.zz", vec![7; 300 << 20], 0o606),
+        ];
+        let dirs = [("sub/locked/deep", 0o500), ("sub/locked", 0o555), ("sub", 0o1777), ("", 0o750)];
+        let chmod = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        for (n, d, m) in &files {
+            fs::write(src.join(n), d).unwrap();
+            chmod(&src.join(n), *m);
+        }
+        for (n, m) in dirs {
+            chmod(&src.join(n), m);
+        }
+        let plan = Plan::default();
+        let mut z = Vec::new();
+        let o = crate::container::Options { threads: 4, verbose: false };
+        let own = crate::sys::mode(&fs::metadata(&src).unwrap());
+        std::thread::scope(|sc| {
+            sc.spawn(|| plan_folder(scan(&src, None).unwrap(), 4, &plan));
+            crate::container::compress(&plan, crate::container::FLAG_DIR, own, io::Cursor::new(&mut z), &o).unwrap();
+        });
+        let (h, at) = crate::container::open(&z).unwrap();
+        let mut u = Unpacker::new(&dst, 4, h.mode.is_some());
+        crate::container::decompress(&z, at, &h, &mut u, 4).unwrap();
+        let (.., late) = u.finish().unwrap();
+        set_modes(&dst, late, h.mode);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        for (n, d, m) in &files {
+            assert!(fs::read(dst.join(n)).unwrap() == *d, "{n}: bytes");
+            assert_eq!(mode(&dst.join(n)), *m, "{n}");
+        }
+        for (n, m) in dirs {
+            assert_eq!(mode(&dst.join(n)), m, "folder {n:?}");
+        }
+        for r in [&src, &dst] {
+            for (n, _) in dirs.iter().rev() {
+                chmod(&r.join(n), 0o755);
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }
