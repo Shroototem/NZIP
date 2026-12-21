@@ -1,8 +1,9 @@
-# Sandbox: the Windows cross toolchain (.sandbox/win)
+# Windows cross toolchain (.sandbox/win), used by scripts/build-windows.sh
 /.sandbox/
 # Build output: target/release (Linux), target/tune (Linux dev), target/windows
 /target/
-# Benchmark data (large, downloaded)
+# Benchmark data for bench/lodecheck.sh (large, optional)
 /data/
-# Archives made from this repo
+# Archives, and the temporary files nzip leaves if it is killed while writing
 *.nz
+.*.nzpart-*
