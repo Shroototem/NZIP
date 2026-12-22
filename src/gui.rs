@@ -196,7 +196,7 @@ fn name(p: &Path) -> String {
 }
 
 fn read_archive(p: &Path) -> io::Result<Vec<(String, bool, u64)>> {
-    let r = crate::container::AtFile(std::fs::File::open(p)?, std::fs::metadata(p)?.len());
+    let r = crate::outfile::open_input(p).map(|(f, m)| crate::container::AtFile(f, m.len()))?;
     let (h, at) = crate::container::open(&r)?;
     if h.flags & crate::container::FLAG_DIR == 0 {
         return Ok(vec![(name(&crate::outfile::unpack_name(p)), false, h.total)]);
@@ -398,6 +398,7 @@ fn start(cmd: &str, from: &Path, to: &Path, flags: &[&str], list: &[String], reo
     let _ = crate::par::spawn("nz-job", move || {
         let (mut line, mut buf) = (Vec::new(), [0u8; 4096]);
         let mut err = "nzip stopped unexpectedly".to_string();
+        let mut warn = String::new();
         let mut out = child.stderr.take();
         while let Some(n) = out.as_mut().and_then(|o| o.read(&mut buf).ok()).filter(|&n| n > 0) {
             for &b in &buf[..n] {
@@ -407,7 +408,9 @@ fn start(cmd: &str, from: &Path, to: &Path, flags: &[&str], list: &[String], reo
                 }
                 let s = String::from_utf8_lossy(&line).trim().to_string();
                 line.clear();
-                if let Some(e) = s.strip_prefix("nzip: ") {
+                if let Some(w) = s.strip_prefix("nzip: warning: ") {
+                    warn = format!("{warn}\n{w}");
+                } else if let Some(e) = s.strip_prefix("nzip: ") {
                     err = e.to_string();
                 } else if let Some(t) = s.strip_prefix("archiving ").or(s.strip_prefix("extracting ")) {
                     // [####....]  12.3%  sizes, speed, time left
@@ -418,8 +421,10 @@ fn start(cmd: &str, from: &Path, to: &Path, flags: &[&str], list: &[String], reo
                 }
             }
         }
-        let ok = child.wait().is_ok_and(|s| s.success());
-        job.lock().unwrap().end = Some(if ok { Ok(()) } else { Err(err) });
+        // (2: done, but files it may not read are left out)
+        let ok = child.wait().is_ok_and(|s| matches!(s.code(), Some(0 | 2)));
+        let mut j = job.lock().unwrap();
+        (j.text, j.end) = (warn, Some(if ok { Ok(()) } else { Err(err) }));
     });
     tick();
 }
@@ -454,6 +459,9 @@ fn tick() {
             ui::progress(&say, None, false);
             if !next.as_os_str().is_empty() {
                 open(next);
+            }
+            if !text.is_empty() {
+                ui::alert(&format!("{say}\n{text}"));
             }
         }
         Ok(()) => {

@@ -64,7 +64,8 @@ impl Index {
                 ix.blocks.push(b);
             }
         }
-        if ix.manifests.is_empty() || more.is_some() || pos != sp || sp != h.total {
+        // (an empty folder has no manifest)
+        if more.is_some() || pos != sp || sp != h.total {
             return Err(bad("the archive's file list does not match its data"));
         }
         Ok(ix)
@@ -141,7 +142,8 @@ impl Index {
 
     /// The entries that `picks` (paths in the archive; none: everything) name or hold.
     fn chosen(&self, picks: &[String]) -> io::Result<Vec<usize>> {
-        let mut hit = vec![picks.is_empty(); picks.len().max(1)];
+        // (the whole folder is there even if it is empty)
+        let mut hit: Vec<bool> = picks.iter().map(|p| p.is_empty()).collect();
         let v = (0..self.items.len())
             .filter(|&i| {
                 let rel = &self.items[i].rel;
@@ -443,6 +445,7 @@ pub fn extract(input: &dyn At, archive: &Path, h: &Header, ix: &Index, picks: &[
         Some(i) => archive.with_file_name(ix.items[i].rel.rsplit('/').next().unwrap_or_default()),
         None => crate::outfile::unpack_name(archive),
     });
+    crate::outfile::not_same(archive, &out)?;
     // the path under `out`: from the one folder's own on, else the whole
     let cut = one.map_or(0, |i| ix.items[i].rel.len() + 1);
     let own = one.map_or(h.mode, |i| h.mode.map(|_| ix.items[i].mode));
@@ -480,6 +483,7 @@ pub fn extract(input: &dyn At, archive: &Path, h: &Header, ix: &Index, picks: &[
     for i in v {
         let e = &ix.items[i];
         let rel = e.rel.get(cut..).unwrap_or("");
+        out_path(&root, &e.rel)?; // (only to check it)
         if e.kind == 1 {
             if !rel.is_empty() {
                 if h.mode.is_some() {
@@ -540,7 +544,7 @@ pub fn extract(input: &dyn At, archive: &Path, h: &Header, ix: &Index, picks: &[
     }
     drop(bar);
     match guard {
-        Guard::File(g) => g.commit()?,
+        Guard::File(g) => g.commit(false)?,
         Guard::Dir(g) => g.commit()?,
     }
     set_modes(&out, late, own.filter(|_| !into));
@@ -651,7 +655,7 @@ mod tests {
         let mut z = Vec::new();
         let o = crate::container::Options { threads: 4, verbose: false };
         std::thread::scope(|sc| {
-            sc.spawn(|| plan_folder(scan(&src, None).unwrap(), 4, &plan));
+            sc.spawn(|| plan_folder(scan(&src, &[]).unwrap().0, 4, &plan));
             crate::container::compress(&plan, crate::container::FLAG_DIR, Some(0o755), io::Cursor::new(&mut z), &o).unwrap();
         });
         let (h, at) = crate::container::open(&z).unwrap();

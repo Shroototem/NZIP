@@ -26,6 +26,7 @@
 //!            pieces (as kind 3, over its stream bytes; no copies from itself). Unpacking
 //!            packs the blocks again. Copies from it are of its stream bytes (read back
 //!            by unpacking its blocks again); a duplicate of it copies the file.
+//!   A folder with nothing in it has no manifest at all.
 //!   bit 7 of a kind (not 4): permission bits:varint come after the path; without it they
 //!            are 0644 (folder: 0755), if the archive keeps permissions (see the header)
 //! ```
@@ -73,9 +74,10 @@ pub struct Entry {
 
 /// Lists a folder recursively. Files are grouped by extension and name so that similar data
 /// sits together in the stream (better models, better matches).
-/// `skip` (the archive being written) is left out even when it lies inside `root`.
-pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
-    let skip = skip.and_then(|p| Some((p.file_name()?.to_os_string(), fs::canonicalize(p).ok()?)));
+/// `skip` (the archive being written, and the one it replaces) is left out even when it
+/// lies inside `root`.
+pub fn scan(root: &Path, skip: &[&Path]) -> io::Result<(Vec<Entry>, Left)> {
+    let skip: Vec<_> = skip.iter().filter_map(|p| Some((p.file_name()?.to_os_string(), fs::canonicalize(p).ok()?))).collect();
     // folders are listed on several threads: on a cold disk each listing waits for it, and
     // one thread walking a big tree left the disk nearly idle
     struct Walk {
@@ -86,11 +88,11 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     let q = Mutex::new(Walk { dirs: vec![(root.to_path_buf(), String::new())], busy: 0, err: None });
     let cv = std::sync::Condvar::new();
     let n = crate::sys::cpus().clamp(1, 32);
-    let parts: Vec<Vec<Entry>> = std::thread::scope(|sc| {
+    let parts: Vec<(Vec<Entry>, Left)> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..n)
             .map(|_| {
                 crate::par::spawn_in(sc, "nz-scan", || {
-                        let mut out = Vec::new();
+                        let mut out = Default::default();
                         loop {
                             let (d, rel_d) = {
                                 let mut g = q.lock().unwrap();
@@ -137,7 +139,13 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     if let Some(e) = q.into_inner().unwrap().err {
         return Err(e);
     }
-    let mut out: Vec<Entry> = parts.into_iter().flatten().collect();
+    let (mut out, mut left) = (Vec::new(), Left::default());
+    for (v, l) in parts {
+        out.extend(v);
+        left.special += l.special;
+        left.denied.extend(l.denied);
+    }
+    left.denied.sort_unstable();
     // folders first; files by extension, then by name (copies of one file in different
     // folders sit side by side), then by path (so the order never depends on the
     // threads); files without an extension last (mostly Unity bundles: rebuilding them
@@ -145,37 +153,87 @@ pub fn scan(root: &Path, skip: Option<&Path>) -> io::Result<Vec<Entry>> {
     let name = |e: &Entry| e.rel.rsplit_once('/').map_or(e.rel.as_str(), |(_, n)| n).to_string();
     let ext = |e: &Entry| e.rel.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
     out.sort_by_cached_key(|e| { let x = ext(e); (!e.dir, !e.dir && x.is_empty(), x, name(e), e.rel.clone()) });
-    Ok(out)
+    Ok((out, left))
+}
+
+/// What `scan` left out.
+#[derive(Default)]
+pub struct Left {
+    /// symbolic links, pipes, sockets and devices
+    pub special: usize,
+    /// files and folders this user may not read
+    pub denied: Vec<String>,
+}
+
+impl Left {
+    /// Tells the user; true if anything could not be read.
+    pub fn warn(&self) -> bool {
+        const SHOWN: usize = 10;
+        if self.special > 0 {
+            eprintln!("nzip: warning: left out {} symbolic link(s) or special file(s)", self.special);
+        }
+        for p in self.denied.iter().take(SHOWN) {
+            eprintln!("nzip: warning: left out, no permission to read it: {p}");
+        }
+        if self.denied.len() > SHOWN {
+            eprintln!("nzip: warning: left out, no permission to read them: {} more", self.denied.len() - SHOWN);
+        }
+        !self.denied.is_empty()
+    }
 }
 
 /// One folder's entries into `out`, its subfolders into `sub` (see `scan`).
-fn list_dir(d: &Path, rel_d: &str, skip: &Option<(std::ffi::OsString, PathBuf)>, out: &mut Vec<Entry>, sub: &mut Vec<(PathBuf, String)>) -> io::Result<()> {
-    for e in fs::read_dir(d)? {
+fn list_dir(d: &Path, rel_d: &str, skip: &[(std::ffi::OsString, PathBuf)], (out, left): &mut (Vec<Entry>, Left), sub: &mut Vec<(PathBuf, String)>) -> io::Result<()> {
+    let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+    let dir = match fs::read_dir(d) {
+        Err(e) if denied(&e) && !rel_d.is_empty() => {
+            left.denied.push(rel_d.to_string());
+            return Ok(());
+        }
+        r => r?,
+    };
+    for e in dir {
         let e = e?;
         let p = e.path();
         let ft = e.file_type()?;
+        if !ft.is_dir() && !ft.is_file() {
+            left.special += 1;
+            continue;
+        }
         let fname = e.file_name();
-        let fname_s = fname.to_string_lossy();
+        // (changing the name instead could make two files one)
+        let Some(fname_s) = fname.to_str() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: this name is not valid Unicode text, which an archive cannot hold; rename it and try again", p.display())));
+        };
         let mut rel = String::with_capacity(rel_d.len() + 1 + fname_s.len());
         if !rel_d.is_empty() {
             rel.push_str(rel_d);
             rel.push('/');
         }
-        rel.push_str(&fname_s);
+        rel.push_str(fname_s);
+        if skip.iter().any(|(name, canon)| fname == *name && fs::canonicalize(&p).ok().as_ref() == Some(canon)) {
+            continue;
+        }
+        let m = match e.metadata() {
+            Err(e) if denied(&e) => {
+                left.denied.push(rel);
+                continue;
+            }
+            r => r?,
+        };
         if ft.is_dir() {
             sub.push((p.clone(), rel.clone()));
-            let mode = crate::sys::mode(&e.metadata()?).unwrap_or(usual_mode(true));
+            let mode = crate::sys::mode(&m).unwrap_or(usual_mode(true));
             out.push(Entry { rel, dir: true, mode, size: 0, path: p });
-        } else if ft.is_file() {
-            if let Some((name, canon)) = skip {
-                if fname == *name && fs::canonicalize(&p).ok().as_ref() == Some(canon) {
-                    continue;
-                }
+        } else {
+            let mode = crate::sys::mode(&m).unwrap_or(usual_mode(false));
+            // (what everybody may read need not be tried)
+            if mode & 0o444 != 0o444 && File::open(&p).is_err_and(|e| denied(&e)) {
+                left.denied.push(rel);
+                continue;
             }
-            let m = e.metadata()?;
-            out.push(Entry { rel, dir: false, mode: crate::sys::mode(&m).unwrap_or(usual_mode(false)), size: m.len(), path: p });
+            out.push(Entry { rel, dir: false, mode, size: m.len(), path: p });
         }
-        // symlinks and special files are skipped
     }
     Ok(())
 }
@@ -1360,6 +1418,20 @@ fn safe_join(root: &Path, rel: &str) -> io::Result<PathBuf> {
     Ok(root.join(p))
 }
 
+/// Whether Windows would write a file of this path under another name: `a:b` goes into a
+/// hidden part of `a`, `a\\b` into a folder `a`, and a last dot or space is dropped.
+fn changed_on_windows(rel: &str) -> bool {
+    rel.contains([':', '\\']) || rel.split('/').any(|n| n.ends_with(['.', ' ']))
+}
+
+/// `safe_join` for a file or folder about to be written.
+fn out_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    if cfg!(windows) && changed_on_windows(rel) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Windows cannot hold a file of this name: {rel} (nzip x -i PATH extracts others)")));
+    }
+    safe_join(root, rel)
+}
+
 /// How a file is rebuilt, in order.
 enum Part {
     /// the next bytes of the stream
@@ -2073,11 +2145,10 @@ impl Unpacker {
                 }
                 continue;
             }
-            let len = read_varint(&mut r)? as usize;
-            let mut name = vec![0u8; len];
+            let mut name = vec![0u8; (read_varint(&mut r)? as usize).min(m.len())];
             r.read_exact(&mut name)?;
             let rel = String::from_utf8(name).map_err(|_| bad("bad path"))?;
-            let p = safe_join(&self.root, &rel)?;
+            let p = out_path(&self.root, &rel)?;
             let dir = k[0] == 1;
             let m = if own_mode { read_varint(&mut r)? } else { usual_mode(dir) as u64 };
             if m > 0o7777 {
@@ -2388,7 +2459,7 @@ impl Unpacker {
     /// permissions for `set_modes` once the folder is in its place.
     pub fn finish(mut self) -> io::Result<(u64, u64, Vec<(PathBuf, u32)>)> {
         if self.rounds == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing folder manifest"));
+            fs::create_dir_all(&self.root)?; // an empty folder has no manifest
         }
         self.open_next()?; // creates any remaining empty or copied files
         if self.cur.is_some() || self.more.is_some() {
@@ -2404,9 +2475,10 @@ impl Unpacker {
 
 /// Sets the permissions `finish` left (of folders: files still had to go into them) under
 /// `root`, and its own; what lies inside a folder before the folder.
-pub fn set_modes(root: &Path, mut late: Vec<(PathBuf, u32)>, own: Option<u32>) {
-    late.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    for (p, m) in &late {
+pub fn set_modes(root: &Path, late: Vec<(PathBuf, u32)>, own: Option<u32>) {
+    let mut by: Vec<(u128, u64)> = late.iter().enumerate().map(|(i, l)| (l.0.components().count() as u128, i as u64)).collect();
+    crate::sys::sort_keyed(&mut by);
+    for (p, m) in by.iter().rev().map(|k| &late[k.1 as usize]) {
         crate::sys::set_mode(&root.join(p), *m);
     }
     if let Some(m) = own {
@@ -2521,7 +2593,7 @@ mod tests {
         let o = crate::container::Options { threads: 4, verbose: false };
         let own = crate::sys::mode(&fs::metadata(&src).unwrap());
         std::thread::scope(|sc| {
-            sc.spawn(|| plan_folder(scan(&src, None).unwrap(), 4, &plan));
+            sc.spawn(|| plan_folder(scan(&src, &[]).unwrap().0, 4, &plan));
             crate::container::compress(&plan, crate::container::FLAG_DIR, own, io::Cursor::new(&mut z), &o).unwrap();
         });
         let (h, at) = crate::container::open(&z).unwrap();
@@ -2542,6 +2614,59 @@ mod tests {
                 chmod(&r.join(n), 0o755);
             }
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder with nothing to keep (empty, or only a symbolic link) comes back empty.
+    #[test]
+    fn empty_folder() {
+        let root = std::env::temp_dir().join(format!("nzip-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("in"), root.join("out"));
+        fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink("nowhere", src.join("link")).unwrap();
+        let plan = Plan::default();
+        let mut z = Vec::new();
+        let (entries, left) = scan(&src, &[]).unwrap();
+        assert_eq!((entries.len(), left.special), (0, 1));
+        plan_folder(entries, 2, &plan);
+        let o = crate::container::Options { threads: 2, verbose: false };
+        crate::container::compress(&plan, crate::container::FLAG_DIR, Some(0o755), io::Cursor::new(&mut z), &o).unwrap();
+        let (h, at) = crate::container::open(&z).unwrap();
+        // a changed bit anywhere before the trailer's magic is noticed, and an archive without
+        // a trailer (older builds) is fine
+        for bit in 0..(z.len() - 4) * 8 {
+            let mut bad = z.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(crate::container::open(&bad).and_then(|(h, at)| crate::container::decompress(&bad, at, &h, &mut io::sink(), 1)).is_err(), "bit {bit}");
+        }
+        assert!(crate::container::open(&z[..z.len() - 8].to_vec()).is_ok());
+        let mut u = Unpacker::new(&dst, 2, true);
+        crate::container::decompress(&z, at, &h, &mut u, 2).unwrap();
+        u.finish().unwrap();
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        let ix = pick::Index::read(&z, at, &h).unwrap();
+        assert_eq!(ix.list(&[String::new()], &mut Vec::new()).unwrap(), (0, 0, 0));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Names an archive cannot hold are an error: changed, two of them could become one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn odd_names_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!("nzip-odd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/\u{e9}t\u{e9} \u{1f4c1}"), b"fine").unwrap();
+        assert_eq!(scan(&root, &[]).unwrap().0.len(), 2);
+        assert!(changed_on_windows("a/b:c") && changed_on_windows("a./b") && !changed_on_windows(".a/b.c d"));
+        let odd = root.join("sub").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        fs::write(&odd, b"one").unwrap();
+        assert!(scan(&root, &[]).is_err());
+        fs::remove_file(&odd).unwrap();
+        fs::create_dir(&odd).unwrap();
+        assert!(scan(&root, &[]).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 }

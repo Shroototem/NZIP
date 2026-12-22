@@ -20,6 +20,7 @@ nzip x [flags] <archive.nz> [out]       extract a file or folder
 nzip l [flags] <archive.nz>             list what the archive holds
 nzip t [flags] <archive.nz>             test integrity
 nzip info                               show detected hardware
+nzip --version                          show the version
 ```
 
 For example `nzip a -pf "folder/file.txt" ~/path/file.nz`. Flags go anywhere after the
@@ -91,8 +92,14 @@ folder ─► plan (duplicates, repeated pieces) ─► 4 MB blocks ─► LZ + 
 
 * Output depends only on the data, never on the thread count or timing.
 * Files and folders get back all their permission bits, whatever the umask (Linux, macOS;
-  dates, owners and symbolic links are not kept).
-* Every block carries a CRC-32; a corrupt archive is reported, never unpacked silently.
+  dates, owners and symbolic links are not kept; nzip says how many links it left out).
+* Files and folders you have no permission to read are left out with a warning that names
+  them, and nzip then ends with exit code 2 instead of 0.
+* A file or folder whose name is not valid Unicode text stops the archiving with an error
+  that names it, rather than coming back under another name.
+* Every block carries a CRC-32, and so does the archive's header (archives made before
+  2026-12-22 have none for the header); a corrupt archive is reported, never unpacked
+  silently.
 * About 3x the block size of RAM per block in flight; with less RAM fewer blocks run at
   once and the bytes are the same.
 * Unpacking keeps the latest output in memory (up to 256 MB, recycled) so repeated pieces
@@ -121,7 +128,21 @@ to take 1 GB of new file data. Details in [bench/nzip-vs-7z.md](bench/nzip-vs-7z
 cargo build --release                                       # Linux release: target/release/nzip
 cargo build --release --features tune --target-dir target/tune  # Linux dev build: NZ_* tuning switches, --bench, profiler
 scripts/build-windows.sh                                    # Windows: target/windows/x86_64-pc-windows-gnullvm/release/nzip.exe
-cargo test --release                                        # unit tests
+cargo test --release                                        # unit tests, and tests of the whole program
 ```
 
-No dependencies beyond the Rust standard library. nzip runs on the CPU only.
+The Linux release needs glibc 2.36 (2022) or newer; without `.cargo/config.toml` it is 26 KB
+bigger and runs on older systems too. No dependencies beyond the Rust standard library. nzip runs on the CPU only.
+
+## Opening archives with a double-click
+
+* **Linux:** `scripts/install-linux.sh` copies the built program to `~/.local/bin` and makes
+  file managers open `.nz` archives with it.
+* **Windows:** put `scripts/install-windows.cmd` beside `nzip.exe` and double-click it.
+
+Both are for your user only and need no administrator; `scripts/install-linux.sh --remove`
+and `install-windows.cmd remove` undo them.
+
+## License
+
+[Apache-2.0](LICENSE)

@@ -3,7 +3,7 @@ name = "nzip"
 version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Fast lossless compressor: parallel LZ + Huffman, folder dedup, deterministic on every CPU"
+description = "Fast lossless compressor: parallel LZ + rANS, folder dedup, deterministic on every CPU"
 
 [features]
 # dev only: NZ_* environment switches (tuning, tracing), --bench, the profiler.

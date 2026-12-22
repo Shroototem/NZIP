@@ -7,6 +7,8 @@
 //!          they are known only at the end)
 //! block  : kind:u8 raw_len:varint (1 or more) comp_len:varint crc32:u32le payload[comp_len]
 //! end    : kind = 0
+//! trailer: crc32:u32le of the header, "NZHC" (archives of older builds have none, and those
+//!          builds do not look past the end)
 //! LZ payload   : lz stream (lz.rs)
 //! ref payload  : back:varint len:varint lz stream whose history is the stream bytes
 //!                [start - back, start - back + len) before the block (refs.rs)
@@ -24,6 +26,8 @@ use std::io::{self, Read, Seek, Write};
 
 pub const MAGIC: &[u8; 4] = b"NZIP";
 pub const VERSION: u8 = 24;
+/// Ends the trailer. Without one an archive ends in KIND_END, a 0.
+const TRAILER: &[u8; 4] = b"NZHC";
 /// Oldest version that still unpacks (23: no permissions).
 const OLDEST: u8 = 23;
 pub const FLAG_DIR: u8 = 1;
@@ -331,7 +335,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
     hdr.extend_from_slice(MAGIC);
     hdr.push(VERSION);
     hdr.push(flags | if mode.is_some() { FLAG_MODE } else { 0 });
-    let total_at = hdr.len() as u64;
+    let total_at = hdr.len();
     hdr.extend_from_slice(&[0; 8]); // the stream length, written at the end
     hdr.extend_from_slice(&[0; 8]); // exact max reference back-distance used, written at the end
     write_varint(&mut hdr, bs as u64);
@@ -420,9 +424,13 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
             out.write_all(&[KIND_END])?;
             stm.out_bytes += 1;
             // the stream length and exact max reference window into the header
-            out.seek(io::SeekFrom::Start(total_at))?;
-            out.write_all(&stm.in_bytes.to_le_bytes())?;
-            out.write_all(&max_back.to_le_bytes())?;
+            hdr[total_at..total_at + 8].copy_from_slice(&stm.in_bytes.to_le_bytes());
+            hdr[total_at + 8..total_at + 16].copy_from_slice(&max_back.to_le_bytes());
+            out.write_all(&crate::codec::crc32(&hdr).to_le_bytes())?;
+            out.write_all(TRAILER)?;
+            stm.out_bytes += 8;
+            out.seek(io::SeekFrom::Start(0))?;
+            out.write_all(&hdr)?;
             out.seek(io::SeekFrom::End(0))?;
             out.flush()
         });
@@ -533,10 +541,6 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
                     #[cfg(feature = "tune")]
                     input.block_done(at, want, p.data.len());
                     crate::progress::block(want as u64, p.data.len() as u64);
-                    // big blocks (-b): give the memory back between blocks
-                    if b.capacity() > 64 << 20 {
-                        *b = Vec::new();
-                    }
                     Ok((at, p))
                 })
             },
@@ -627,7 +631,15 @@ pub fn open(input: &dyn At) -> io::Result<(Header, u64)> {
     input.read_at(0, &mut b)?;
     let mut r = &b[..];
     let h = read_header(&mut r)?;
-    Ok((h, (b.len() - r.len()) as u64))
+    let len = b.len() - r.len();
+    let mut end = [0; 8];
+    if input.size() >= len as u64 + 8 {
+        input.read_at(input.size() - 8, &mut end)?;
+        if end[4..] == *TRAILER && end[..4] != crate::codec::crc32(&b[..len]).to_le_bytes() {
+            return Err(bad("corrupt archive header"));
+        }
+    }
+    Ok((h, len as u64))
 }
 
 /// A block: its header, where its payload is in the archive (`off`) and its bytes in the
@@ -773,72 +785,10 @@ pub fn decompress_blocks(input: &dyn At, pick: Option<&[Blk]>, mut at: u64, h: &
     // one block per thread, as the memory left beside the sink allows
     let left = crate::sys::mem_budget().saturating_sub(out.holds());
     let workers = threads.min((left / block_mem(bs)) as usize).max(1);
-    let size = input.size();
     let mut written = 0u64;
     let mut done = false;
     // stream offset of the next block, and the newest stream bytes for reference blocks
     let mut sp = 0u64;
-    // Fast direct single-threaded path: avoids pipeline thread spawn, channel overhead,
-    // and per-block header pread syscalls (1 MiB read-ahead cache cuts syscalls ~10x).
-    if workers == 1 && h.window == 0 && pick.is_none() {
-        let mut rcache: Vec<u8> = Vec::new();
-        let mut rc_start = 0u64;
-        let mut rc_end = 0u64;
-        let ensure = |rcache: &mut Vec<u8>, rc_start: &mut u64, rc_end: &mut u64, off: u64, need: usize| -> io::Result<()> {
-            if off < *rc_start || off + need as u64 > *rc_end {
-                let fetch = (2 << 20).max(need as u64).min(size.saturating_sub(off)) as usize;
-                if fetch < need {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                if rcache.len() < fetch {
-                    rcache.resize(fetch, 0);
-                }
-                input.read_at(off, &mut rcache[..fetch])?;
-                *rc_start = off;
-                *rc_end = off + fetch as u64;
-            }
-            Ok(())
-        };
-        while !done {
-            let n = (size.saturating_sub(at)).min(25) as usize;
-            ensure(&mut rcache, &mut rc_start, &mut rc_end, at, n)?;
-            let hs = (at - rc_start) as usize;
-            let mut r = &rcache[hs..hs + n];
-            let kind = read_u8(&mut r)?;
-            if kind == KIND_END {
-                break;
-            }
-            let raw_len = read_varint(&mut r)? as usize;
-            let comp_len = read_varint(&mut r)? as usize;
-            let max = if kind == KIND_SIDE { MAX_SIDE } else { bs.max(1) };
-            if raw_len > max || comp_len > raw_len + (1 << 16) || (raw_len == 0 && kind != KIND_SIDE) {
-                return Err(bad("corrupt block header"));
-            }
-            let mut c = [0u8; 4];
-            r.read_exact(&mut c)?;
-            let crc = u32::from_le_bytes(c);
-            let off = at + (n - r.len()) as u64;
-            at = off + comp_len as u64;
-            if at > size {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            ensure(&mut rcache, &mut rc_start, &mut rc_end, off, comp_len)?;
-            let ds = (off - rc_start) as usize;
-            let data = &rcache[ds..ds + comp_len];
-            if kind == KIND_SIDE {
-                let d = unpack_side(&Raw { kind, raw_len, crc, data })?;
-                out.side(&d)?;
-            } else {
-                let d = unpack_block(&Raw { kind, raw_len, crc, data }, sp, None, 1)?;
-                sp += raw_len as u64;
-                written += d.len() as u64;
-                crate::progress::block(raw_len as u64, comp_len as u64);
-                out.block(crate::pool::Buf::new(d))?;
-            }
-        }
-        out.flush()?;
-        return Ok(written);
-    }
     // When decoding an archive with cross-block references, spawn spare worker threads (still
     // strictly capped to `workers` active CPU tokens!) so if a thread waits in `DecRing::get`
     // and drops its token, another thread immediately decodes the next independent block.

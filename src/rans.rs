@@ -94,6 +94,7 @@ const LOG2_FRAC: [u16; 256] = {
 };
 
 /// Shannon entropy of histogram `f` in Q12 bits (bits * 4096).
+#[inline(never)]
 fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
     let mut tot = 0u64;
     let mut nz = 0usize;
@@ -120,6 +121,7 @@ fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
 
 /// Normalizes symbol counts to sum to `SCALE` (2048), keeping >= 1 for every nonzero symbol.
 /// Returns all zeros if `counts` is all zeros.
+#[inline(never)]
 fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
     let mut norm = [0u16; 256];
     let mut tot = 0u64;
@@ -203,6 +205,7 @@ fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
 ///   - `64..=71`: 2-byte freq `((b - 64) << 8) | next_byte` (1..=2047)
 ///   - `72..=127`: `b - 70` consecutive ones (`2..=57` symbols with freq 1)
 ///   - `128..=255`: single freq `b - 127` (`1..=128`)
+#[inline(never)]
 fn write_table(out: &mut Vec<u8>, norm: &[u16; 256]) {
     let mut sum = 0u32;
     let mut nz = 0usize;
@@ -355,6 +358,7 @@ impl EncSym {
     }
 }
 
+#[inline(never)]
 fn build_enc_table(norm: &[u16; 256], out: &mut [EncSym; 256]) {
     let mut cum = 0u16;
     for s in 0..256 {
@@ -513,7 +517,15 @@ fn build_clusters_if_worth(
         row_off[nr] = sparse.len() as u32;
 
         // Sort active rows descending by (score, row) deterministically
-        scores[..nr].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for i in 1..nr {
+            let x = scores[i];
+            let mut j = i;
+            while j > 0 && (scores[j - 1].0 < x.0 || (scores[j - 1].0 == x.0 && scores[j - 1].1 > x.1)) {
+                scores[j] = scores[j - 1];
+                j -= 1;
+            }
+            scores[j] = x;
+        }
 
         // Seed centroids from `sparse` (NOT 256x256 dense scan!)
         for cl in 0..k {
@@ -1545,37 +1557,9 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 build_enc_table(&norm, &mut enc_tbls[8 + cl]);
             }
             if dr_used_k == 1 {
-                let get_cs = |r: &LitRec| -> (usize, usize) {
-                    let is_raw = (r.meta & 8) != 0;
-                    let is_d1 = (r.meta & 4) != 0;
-                    let d_ctx = if is_d1 { 4 + (r.meta >> 4) as usize } else { (r.meta & 3) as usize };
-                    let c = if is_raw { 8 } else { d_ctx };
-                    let sym = if is_raw { r.raw as usize } else { r.delta as usize };
-                    (c, sym)
-                };
-                unsafe {
-                    let mut i = m;
-                    if i & 1 == 1 {
-                        i -= 1;
-                        let (c, sym) = get_cs(recs.get_unchecked(i));
-                        s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), &mut wp);
-                    }
-                    while i >= 2 {
-                        i -= 2;
-                        let (c1, sym1) = get_cs(recs.get_unchecked(i + 1));
-                        let (c0, sym0) = get_cs(recs.get_unchecked(i));
-                        let (ns1, ns0) = rans_put_pair(
-                            s1,
-                            enc_tbls.get_unchecked(c1).get_unchecked(sym1),
-                            s0,
-                            enc_tbls.get_unchecked(c0).get_unchecked(sym0),
-                            &mut wp,
-                        );
-                        s1 = ns1;
-                        s0 = ns0;
-                    }
-                }
-            } else {
+                map_o1 = [0u8; 256];
+            }
+            {
                 let get_cs = |r: &LitRec| -> (usize, usize) {
                     let is_raw = (r.meta & 8) != 0;
                     let is_d1 = (r.meta & 4) != 0;

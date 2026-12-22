@@ -649,6 +649,12 @@ impl<'a> EcDec<'a> {
         let w0 = d.word_safe() as u64;
         let w1 = d.word_safe() as u64;
         d.dif = (w0 << 32) | w1;
+        // the symbol decoders rely on dif < rng << 49, which every step keeps; only a
+        // damaged stream starts out past it: it reads as zeros and counts as overrun
+        if d.dif >> 49 >= RNG_MAX as u64 {
+            d.dif = 0;
+            d.over = 13;
+        }
         d
     }
 
@@ -1369,5 +1375,17 @@ mod tests {
                 }
             }
         }
+        // a coder that starts out of range (its first word all ones) must not be decoded
+        for at in 0..c.len() - 4 {
+            let mut bad = c.clone();
+            bad[at..at + 4].fill(0xFF);
+            let mut d = Dec::new(&bad, seqs.len());
+            for _ in 0..seqs.len() {
+                if d.seq(0).is_none() {
+                    break;
+                }
+            }
+        }
+        assert!(EcDec::new(&[0xFF; 32]).overrun());
     }
 }

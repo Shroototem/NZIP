@@ -17,8 +17,13 @@ const AVG_BITS_DEFAULT: u32 = 8;
 
 /// log2 of the average chunk size (dev override: NZ_CDC).
 fn avg_bits() -> u32 {
-    static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *B.get_or_init(|| crate::sys::dev_num("NZ_CDC", AVG_BITS_DEFAULT))
+    #[cfg(feature = "tune")]
+    {
+        static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        return *B.get_or_init(|| crate::sys::dev_num("NZ_CDC", AVG_BITS_DEFAULT));
+    }
+    #[cfg(not(feature = "tune"))]
+    AVG_BITS_DEFAULT
 }
 /// Smaller files are left whole.
 pub const MIN_FILE: u64 = 16 << 10;

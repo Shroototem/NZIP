@@ -648,6 +648,19 @@ pub fn set_mode(p: &std::path::Path, mode: u32) {
 /// Files and folders whose permissions could not be set (file systems without them).
 pub static MODE_FAILS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Lists the process as nzip: started again through /proc/self/exe (main.rs, gui.rs), it
+/// would show as `exe` in top.
+pub fn name_process() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn prctl(op: i32, ...) -> i32;
+        }
+        // safety: PR_SET_NAME (15) copies the string
+        unsafe { prctl(15, c"nzip".as_ptr()) };
+    }
+}
+
 /// The process's umask, read once.
 #[cfg(unix)]
 fn umask() -> u32 {

@@ -81,12 +81,13 @@ impl OutFile {
         &self.tmp
     }
 
-    /// Moves the finished file into place (the file must be flushed and closed).
-    pub fn commit(mut self) -> io::Result<()> {
+    /// Moves the finished file into place (the file must be flushed and closed; `synced`:
+    /// it is on the disk already).
+    pub fn commit(mut self, synced: bool) -> io::Result<()> {
         if !self.force && self.dest.exists() {
             return Err(exists_err(&self.dest));
         }
-        if self.dest.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        if !synced && self.dest.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
             // remove the old file first: renaming over it makes some file systems (btrfs,
             // ext4) write the new file to disk at once
             fs::remove_file(&self.dest)?;
@@ -202,8 +203,9 @@ fn merge(src: &Path, dst: &Path) -> io::Result<()> {
 /// Default archive name for `input`: `<name>.nz` next to it, never inside it, also for
 /// `.`, `..` and paths ending in a separator.
 pub fn archive_name(input: &Path) -> io::Result<PathBuf> {
-    // (Windows would add \\?\ to a canonical path; there an absolute one has no .. left)
-    let abs = if cfg!(windows) { std::path::absolute(input)? } else { fs::canonicalize(input)? };
+    // a link's archive goes beside the link, so only `.` and `..` are looked up (on Windows
+    // an absolute path has none left)
+    let abs = if cfg!(windows) || input.file_name().is_some() { std::path::absolute(input)? } else { fs::canonicalize(input)? };
     let name = abs.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| OsString::from("root"));
     let mut n = name;
     n.push(".nz");
@@ -216,12 +218,30 @@ pub fn archive_name(input: &Path) -> io::Result<PathBuf> {
 /// Default output for `archive`: its name without `.nz` (or with `.out` added), in the same
 /// folder; never the archive's own folder.
 pub fn unpack_name(archive: &Path) -> PathBuf {
-    let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let out = match name.strip_suffix(".nz") {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => format!("{name}.out"),
-    };
-    archive.with_file_name(out)
+    let mut name = archive.file_name().unwrap_or_default().to_os_string();
+    if archive.extension().is_some_and(|x| x == "nz") {
+        return archive.with_extension("");
+    }
+    name.push(".out");
+    archive.with_file_name(name)
+}
+
+/// The file to pack or unpack, and its length. Devices and pipes have none, and opening a
+/// pipe may wait forever.
+pub fn open_input(p: &Path) -> io::Result<(File, fs::Metadata)> {
+    let m = fs::metadata(p)?;
+    if !m.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", p.display())));
+    }
+    Ok((File::open(p)?, m))
+}
+
+/// An error if the output would replace the input.
+pub fn not_same(input: &Path, out: &Path) -> io::Result<()> {
+    match (fs::canonicalize(input), fs::canonicalize(out)) {
+        (Ok(a), Ok(b)) if a == b => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is both the input and the output", out.display()))),
+        _ => Ok(()),
+    }
 }
 
 // ------------------------------------------------------------------ interruption
@@ -329,9 +349,12 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nzip-names-{}", std::process::id()));
         fs::create_dir_all(d.join("sub")).unwrap();
         let a = archive_name(&d.join("sub/")).unwrap();
-        assert_eq!(a, fs::canonicalize(&d).unwrap().join("sub.nz"));
+        assert_eq!(a, d.join("sub.nz"));
         let a = archive_name(&d.join("sub/.")).unwrap();
-        assert_eq!(a, fs::canonicalize(&d).unwrap().join("sub.nz"));
+        assert_eq!(a, d.join("sub.nz"));
+        let a = archive_name(&d.join("sub/..")).unwrap();
+        assert_eq!(a, fs::canonicalize(&d).unwrap().with_extension("nz"));
+        assert!(open_input(&d).is_err() && not_same(&d, &d.join("sub/..")).is_err() && not_same(&d, &d.join("sub")).is_ok());
         assert_eq!(unpack_name(Path::new("x/a.nz")), Path::new("x/a"));
         assert_eq!(unpack_name(Path::new("x/.nz")), Path::new("x/.nz.out"));
         assert_eq!(unpack_name(Path::new("x/a.bin")), Path::new("x/a.bin.out"));
@@ -355,7 +378,11 @@ mod tests {
         assert!(!dest.exists());
         let (o, f) = OutFile::create(&dest, false).unwrap();
         drop(f);
-        o.commit().unwrap();
+        o.commit(false).unwrap();
+        // replaced in one step
+        let (o, f) = OutFile::create(&dest, true).unwrap();
+        drop(f);
+        o.commit(true).unwrap();
         assert!(dest.exists());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
         fs::remove_dir_all(&d).unwrap();

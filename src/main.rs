@@ -1,5 +1,21 @@
 //! nzip: universal lossless compressor.
 
+// The standard ones stop the program when their output is closed (`nzip info | true`), and
+// that would leave a half-written archive behind. (Above the modules, so that they get
+// these too.)
+macro_rules! print {
+    ($($x:tt)*) => { crate::put(false, format_args!($($x)*)) };
+}
+macro_rules! println {
+    ($($x:tt)*) => { crate::put(false, format_args!("{}\n", format_args!($($x)*))) };
+}
+macro_rules! eprint {
+    ($($x:tt)*) => { crate::put(true, format_args!($($x)*)) };
+}
+macro_rules! eprintln {
+    ($($x:tt)*) => { crate::put(true, format_args!("{}\n", format_args!($($x)*))) };
+}
+
 mod archive;
 mod codec;
 mod container;
@@ -22,13 +38,18 @@ mod sys;
 mod unity;
 
 use container::{FLAG_DIR, Options};
-use std::fs::File;
+use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "\
-nzip 1.0 - fast lossless compressor
+/// Prints to stderr or stdout, if anyone still reads it.
+#[inline(never)]
+fn put(err: bool, x: std::fmt::Arguments) {
+    let _ = if err { io::stderr().write_fmt(x) } else { io::stdout().write_fmt(x) };
+}
+
+const USAGE: &str = concat!("nzip ", env!("CARGO_PKG_VERSION"), " - fast lossless compressor
 
 USAGE:
   nzip <file|folder> [out.nz]             compress it (default output: <input>.nz)
@@ -48,6 +69,7 @@ USAGE:
   nzip l [flags] <archive.nz>             list what the archive holds (-i PATH: only that)
   nzip t [flags] <archive.nz>             test archive integrity
   nzip info                               show detected hardware
+  nzip --version                          show the version of nzip and of its archives
 
 Flags go anywhere after the command, and single-letter flags combine: -pf is -p -f.
 The output path can also be given with -o PATH. Paths after -- are never read as flags.
@@ -70,7 +92,7 @@ FLAGS:
   --disk PCT      share of the output disk's time to use, 1-100 (default 99); nzip
                   pauses its writes while the disk is busier, so other programs' disk
                   access gets through, for at most (100 - PCT)% of the time
-";
+");
 
 struct Args {
     cmd: String,
@@ -89,17 +111,26 @@ struct Args {
     priority: sys::Priority,
 }
 
-fn pct<T: std::str::FromStr + PartialOrd + From<u8>>(v: Option<String>, name: &str) -> Result<T, String> {
-    v.and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| *p >= T::from(1) && *p <= T::from(100)).ok_or_else(|| format!("{name} needs a percentage 1-100"))
+/// A flag's value that is not a path.
+fn text(v: Option<OsString>) -> Option<String> {
+    v?.into_string().ok()
+}
+
+fn pct<T: std::str::FromStr + PartialOrd + From<u8>>(v: Option<OsString>, name: &str) -> Result<T, String> {
+    text(v).and_then(|v| v.trim_end_matches('%').parse().ok()).filter(|p| *p >= T::from(1) && *p <= T::from(100)).ok_or_else(|| format!("{name} needs a percentage 1-100"))
 }
 
 fn parse() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1).peekable();
-    let cmd = match it.peek().map(String::as_str) {
+    let mut it = std::env::args_os().skip(1).peekable();
+    let cmd = match it.peek().map(|c| c.to_str().unwrap_or_default()) {
         Some(c @ ("a" | "x" | "l" | "t" | "info")) => c.to_string(),
         #[cfg(feature = "tune")]
         Some("bench") => "bench".to_string(),
         None | Some("-h" | "--help" | "help") => return Err(USAGE.to_string()),
+        Some("-V" | "--version") => {
+            println!("nzip {} (archive version {})", env!("CARGO_PKG_VERSION"), container::VERSION);
+            std::process::exit(0);
+        }
         // no command: the input tells (below)
         Some(_) => String::new(),
     };
@@ -111,15 +142,18 @@ fn parse() -> Result<Args, String> {
     let mut cpu_pct = 99usize;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut flags = true;
-    while let Some(x) = it.next() {
+    while let Some(arg) = it.next() {
+        let x = arg.to_string_lossy();
         if !flags || x == "-" || !x.starts_with('-') {
-            paths.push(x.into());
+            paths.push(arg.into());
+        } else if arg.to_str().is_none() {
+            return Err(format!("cannot read {x}: put a space between a flag and its path"));
         } else if x == "--" {
             flags = false;
         } else if let Some(long) = x.strip_prefix("--") {
             // --name VALUE or --name=VALUE
             let (name, inline) = match long.split_once('=') {
-                Some((n, v)) => (n, Some(v.to_string())),
+                Some((n, v)) => (n, Some(OsString::from(v))),
                 None => (long, None),
             };
             let mut val = || inline.clone().or_else(|| it.next());
@@ -147,13 +181,13 @@ fn parse() -> Result<Args, String> {
                 "into" if !auto => a.into = true,
                 "help" => return Err(USAGE.to_string()),
                 "output" => a.output = Some(val().ok_or("--output needs a path")?.into()),
-                "include" => a.picks.push(archive::pick::clean(&val().ok_or("--include needs a path in the archive")?)),
-                "threads" => a.threads = val().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("--threads needs a number")?,
+                "include" => a.picks.push(archive::pick::clean(&text(val()).ok_or("--include needs a path in the archive")?)),
+                "threads" => a.threads = text(val()).and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("--threads needs a number")?,
                 "cpu" => cpu_pct = pct(val(), "--cpu")?,
                 "ram" => sys::set_ram_share(pct(val(), "--ram")?),
                 "disk" => disk::set_share(pct(val(), "--disk")?),
                 "priority" => {
-                    a.priority = match val().as_deref() {
+                    a.priority = match text(val()).as_deref() {
                         Some("low") => sys::Priority::Low,
                         Some("idle") => sys::Priority::Idle,
                         Some("normal") => sys::Priority::Normal,
@@ -174,13 +208,13 @@ fn parse() -> Result<Args, String> {
                     'h' => return Err(USAGE.to_string()),
                     'o' | 'i' | 'T' => {
                         let rest = &group[i + 1..];
-                        let v = if rest.is_empty() { it.next() } else { Some(rest.to_string()) };
+                        let v = if rest.is_empty() { it.next() } else { Some(OsString::from(rest)) };
                         if c == 'o' {
                             a.output = Some(v.ok_or("-o needs a path")?.into());
                         } else if c == 'i' {
-                            a.picks.push(archive::pick::clean(&v.ok_or("-i needs a path in the archive")?));
+                            a.picks.push(archive::pick::clean(&text(v).ok_or("-i needs a path in the archive")?));
                         } else {
-                            a.threads = v.and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?;
+                            a.threads = text(v).and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?;
                         }
                         break;
                     }
@@ -250,8 +284,10 @@ fn no_picks(picks: &[String]) -> io::Result<()> {
     if picks.is_empty() { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive holds a single file: extract it without -i")) }
 }
 
-fn run(a: Args) -> io::Result<()> {
+/// Does what `a` says; true if something was left out of the archive that should be in it.
+fn run(a: Args) -> io::Result<bool> {
     let opts = Options { threads: a.threads, verbose: a.verbose };
+    let mut left = archive::Left::default();
         match a.cmd.as_str() {
         "a" => {
             let input = a.input.clone().unwrap_or_default();
@@ -260,14 +296,18 @@ fn run(a: Args) -> io::Result<()> {
                 None => outfile::archive_name(&input)?,
             };
             let t0 = Instant::now();
+            let single = if input.is_dir() { None } else { Some(outfile::open_input(&input)?) };
+            outfile::not_same(&input, &out_path)?;
             let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
             disk::watch(guard.temp_path());
             let mut out = BufWriter::with_capacity(1 << 20, disk::Paced::new(file));
             let mut dup_bytes = 0u64;
             let mut grown = 0u64;
-            let st = if input.is_dir() {
-                // never pack the archive being written, wherever -o puts it
-                let entries = archive::scan(&input, Some(guard.temp_path()))?;
+            let st = if single.is_none() {
+                // never pack the archive being written, wherever -o puts it, nor the old one
+                // in its place
+                let entries;
+                (entries, left) = archive::scan(&input, &[guard.temp_path(), &out_path])?;
                 // the plan grows round by round beside the compressor: packing starts as
                 // soon as the first files are read
                 let total: u64 = entries.iter().map(|e| e.size).sum();
@@ -297,8 +337,7 @@ fn run(a: Args) -> io::Result<()> {
                 grown = more;
                 st
             } else {
-                let f = File::open(&input)?;
-                let m = f.metadata()?;
+                let (f, m) = single.unwrap();
                 let total = m.len();
                 let job = progress::Job::samples(&[(input.as_path(), total)][..a.progress as usize], total);
                 let bar = progress::start("archiving", total, job, a.progress);
@@ -307,7 +346,7 @@ fn run(a: Args) -> io::Result<()> {
                 st
             };
             out.into_inner().map_err(|e| e.into_error())?.into_inner().sync_all()?;
-            guard.commit()?;
+            guard.commit(true)?;
             let us = t0.elapsed().as_micros();
             // real input size: duplicate files count although they are stored once
             let in_bytes = st.in_bytes + dup_bytes - grown;
@@ -329,8 +368,7 @@ fn run(a: Args) -> io::Result<()> {
         }
         "l" => {
             let input = a.input.clone().unwrap_or_default();
-            let f = File::open(&input)?;
-            let r = container::AtFile(f, std::fs::metadata(&input)?.len());
+            let r = archive_file(&input)?;
             let (h, at) = container::open(&r)?;
             let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
             let sum = if h.flags & FLAG_DIR != 0 {
@@ -349,8 +387,7 @@ fn run(a: Args) -> io::Result<()> {
         "x" if !a.picks.is_empty() => {
             let input = a.input.clone().unwrap_or_default();
             let t0 = Instant::now();
-            let f = File::open(&input)?;
-            let r = container::AtFile(f, std::fs::metadata(&input)?.len());
+            let r = archive_file(&input)?;
             let (h, at) = container::open(&r)?;
             if h.flags & FLAG_DIR == 0 {
                 no_picks(&a.picks)?;
@@ -365,9 +402,8 @@ fn run(a: Args) -> io::Result<()> {
             let input = a.input.clone().unwrap_or_default();
             let test = a.cmd == "t";
             let t0 = Instant::now();
-            let f = File::open(&input)?;
-            let len = f.metadata()?.len();
-            let r = container::AtFile(f, len);
+            let r = archive_file(&input)?;
+            let len = r.1;
             let (h, at) = container::open(&r)?;
             let bar = progress::start(if test { "testing" } else { "extracting" }, h.total, progress::Job::Unpack(len), a.progress);
             // extra: bytes of duplicate files, copied rather than decoded
@@ -375,6 +411,7 @@ fn run(a: Args) -> io::Result<()> {
                 (container::decompress(&r, at, &h, &mut io::sink(), a.threads)?, 0)
             } else {
                 let out_path = a.output.clone().unwrap_or_else(|| outfile::unpack_name(&input));
+                outfile::not_same(&input, &out_path)?;
                 if h.flags & FLAG_DIR != 0 {
                     let guard = outfile::OutDir::create(&out_path, a.force, false)?;
                     disk::watch(guard.temp_path());
@@ -397,7 +434,7 @@ fn run(a: Args) -> io::Result<()> {
                     let n = container::decompress(&r, at, &h, &mut out, a.threads)?;
                     out.finish()?;
                     check_len(n, h.total)?;
-                    guard.commit()?;
+                    guard.commit(false)?;
                     if let Some(m) = h.mode {
                         sys::set_mode(&out_path, m);
                     }
@@ -456,7 +493,11 @@ fn run(a: Args) -> io::Result<()> {
             std::process::exit(1);
         }
     }
-    Ok(())
+    Ok(left.warn())
+}
+
+fn archive_file(p: &std::path::Path) -> io::Result<container::AtFile> {
+    outfile::open_input(p).map(|(f, m)| container::AtFile(f, m.len()))
 }
 
 /// Archiving with its buffers in huge pages: glibc's malloc only puts its memory in 2 MB
@@ -493,6 +534,7 @@ fn huge_malloc() {
 }
 
 fn main() {
+    sys::name_process();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if std::env::args_os().nth(1).is_some_and(|c| c == "a") {
         huge_malloc();
@@ -518,7 +560,7 @@ fn main() {
         Ok(a) => a,
         Err(e) if e == USAGE => {
             print!("{USAGE}");
-            std::process::exit(if std::env::args().len() > 1 { 0 } else { 1 });
+            std::process::exit(if std::env::args_os().len() > 1 { 0 } else { 1 });
         }
         Err(e) => {
             eprintln!("nzip: {e} (nzip -h for help)");
@@ -541,13 +583,16 @@ fn main() {
     let r = run(a);
     #[cfg(feature = "tune")]
     prof::dump();
-    if let Err(e) = r {
+    let left_out = r.unwrap_or_else(|e| {
         eprintln!("nzip: {e}");
         std::process::exit(1);
-    }
+    });
     if verbose {
         if let Some(p) = sys::peak_rss() {
             eprintln!("peak RAM: {} MB", p >> 20);
         }
+    }
+    if left_out {
+        std::process::exit(2);
     }
 }

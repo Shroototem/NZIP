@@ -1,0 +1,4 @@
+# Packs the address table that Linux fixes up when nzip starts (26 KB smaller). The program
+# then needs glibc 2.36 (2022) or newer; without these lines it runs on older systems too.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs"]
