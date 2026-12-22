@@ -70,10 +70,10 @@ const RAW_UNPACK: u64 = 30;
 const COPY: u64 = 30;
 
 impl Job {
-    /// Archiving `files` (path, size), in the order they are packed. Coarse samples over the
+    /// Archiving `files` (path, size; none: without a bar), in the order they are packed. Coarse samples over the
     /// whole input come first, then those between them.
-    pub fn samples<'a>(files: impl Iterator<Item = (&'a Path, u64)> + Clone, total: u64, enabled: bool) -> Job {
-        let n = if enabled { (total / PER_SAMPLE).min(SAMPLES) } else { 0 };
+    pub fn samples(files: &[(&Path, u64)], total: u64) -> Job {
+        let n = if files.is_empty() { 0 } else { (total / PER_SAMPLE).min(SAMPLES) };
         if n == 0 {
             return Job::Pack(Vec::new());
         }
@@ -83,7 +83,7 @@ impl Job {
         // the middle of the k-th piece
         let mid = |k: usize| ((2 * k as u64 + 1) as u128 * total as u128 / (2 * n) as u128) as u64;
         let mut pos = 0u64;
-        for (i, (p, size)) in files.clone().enumerate() {
+        for (i, &(p, size)) in files.iter().enumerate() {
             while v.len() < n as usize && mid(v.len()) < pos + size {
                 v.push(Sample { k: v.len(), path: p.to_path_buf(), off: mid(v.len()) - pos, copy: false });
                 at.push((size, i));
@@ -93,16 +93,18 @@ impl Job {
         let mut first = at.clone();
         first.sort_unstable();
         first.dedup_by_key(|x| x.0);
-        for (i, (_, size)) in files.enumerate() {
-            if let Ok(j) = first.binary_search_by_key(&size, |x| x.0) {
+        for (i, (_, size)) in files.iter().enumerate() {
+            if let Ok(j) = first.binary_search_by_key(size, |x| x.0) {
                 first[j].1 = i.min(first[j].1);
             }
         }
         for (s, (size, i)) in v.iter_mut().zip(at) {
             s.copy = first.binary_search_by_key(&size, |x| x.0).is_ok_and(|j| first[j].1 < i);
         }
-        v.sort_by_key(|s| (s.k as u32 + 1).trailing_zeros().abs_diff(31));
-        Job::Pack(v)
+        let mut order: Vec<(u64, usize)> = v.iter().map(|s| (31 - (s.k as u32 + 1).trailing_zeros() as u64, s.k)).collect();
+        order.sort_unstable();
+        let mut v: Vec<Option<Sample>> = v.into_iter().map(Some).collect();
+        Job::Pack(order.iter().filter_map(|o| v[o.1].take()).collect())
     }
 }
 
@@ -304,7 +306,7 @@ mod tests {
         let m = 1u64 << 20;
         let files: Vec<(PathBuf, u64)> = [(300, "a"), (100, "b"), (0, "c"), (100, "d"), (524, "e")].iter().map(|&(s, n)| (PathBuf::from(n), s * m)).collect();
         let total = 1024 * m;
-        let Job::Pack(mut v) = Job::samples(files.iter().map(|(p, s)| (p.as_path(), *s)), total, true) else { panic!() };
+        let Job::Pack(mut v) = Job::samples(&files.iter().map(|(p, s)| (p.as_path(), *s)).collect::<Vec<_>>(), total) else { panic!() };
         assert_eq!(v.len(), 64);
         assert_eq!(v[0].k, 63);
         assert_eq!(v[1].k, 31);
@@ -314,10 +316,9 @@ mod tests {
             assert!(s.k == k && s.off < size);
             assert_eq!(s.copy, s.path == Path::new("d"));
         }
-        // off without the bar, and for small inputs
-        for (t, on) in [(total, false), (8 * m, true)] {
-            assert!(matches!(Job::samples(files.iter().map(|(p, s)| (p.as_path(), *s)), t, on), Job::Pack(v) if v.is_empty()));
-        }
+        // off without the bar (no files given), and for small inputs
+        assert!(matches!(Job::samples(&[], total), Job::Pack(v) if v.is_empty()));
+        assert!(matches!(Job::samples(&[(Path::new("a"), 8 * m)], 8 * m), Job::Pack(v) if v.is_empty()));
     }
 
     /// Work counts by how well it packs, with gaps between samples filled from before.

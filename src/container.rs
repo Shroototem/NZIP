@@ -615,6 +615,12 @@ impl At for Vec<u8> {
     }
 }
 
+/// Whether `p` is an nzip archive (of any version), whatever its name.
+pub fn is_archive(p: &std::path::Path) -> bool {
+    let mut m = [0; 4];
+    p.is_file() && std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut m)).is_ok() && m == *MAGIC
+}
+
 /// Reads the archive header; returns it and the offset of the first block.
 pub fn open(input: &dyn At) -> io::Result<(Header, u64)> {
     let mut b = vec![0u8; input.size().min(64) as usize];
@@ -622,6 +628,87 @@ pub fn open(input: &dyn At) -> io::Result<(Header, u64)> {
     let mut r = &b[..];
     let h = read_header(&mut r)?;
     Ok((h, (b.len() - r.len()) as u64))
+}
+
+/// A block: its header, where its payload is in the archive (`off`) and its bytes in the
+/// stream (`p`).
+#[derive(Clone, Copy)]
+pub struct Blk {
+    kind: u8,
+    pub raw_len: usize,
+    pub comp_len: usize,
+    crc: u32,
+    off: u64,
+    pub p: u64,
+}
+
+/// The block at `at` of the archive (None: it ends there), whose bytes are at `sp` of the
+/// stream; both move on to the next one.
+pub fn next_block(input: &dyn At, at: &mut u64, sp: &mut u64, h: &Header) -> io::Result<Option<Blk>> {
+    // kind, two varints and the CRC fit in 25 bytes
+    let mut hb = [0u8; 25];
+    let size = input.size();
+    let n = size.saturating_sub(*at).min(25) as usize;
+    input.read_at(*at, &mut hb[..n])?;
+    let mut r = &hb[..n];
+    let kind = read_u8(&mut r)?;
+    if kind == KIND_END {
+        return Ok(None);
+    }
+    let raw_len = read_varint(&mut r)? as usize;
+    let comp_len = read_varint(&mut r)? as usize;
+    let max = if kind == KIND_SIDE { MAX_SIDE } else { (h.block_size as usize).max(1) };
+    if raw_len > max || comp_len > raw_len + (1 << 16) || (raw_len == 0 && kind != KIND_SIDE) {
+        return Err(bad("corrupt block header"));
+    }
+    let mut c = [0u8; 4];
+    r.read_exact(&mut c)?;
+    let off = *at + (n - r.len()) as u64;
+    let b = Blk { kind, raw_len, comp_len, crc: u32::from_le_bytes(c), off, p: *sp };
+    *at = off + comp_len as u64;
+    if *at > size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if kind != KIND_SIDE {
+        *sp += raw_len as u64;
+    }
+    Ok(Some(b))
+}
+
+impl Blk {
+    /// A side record (not stream bytes).
+    pub fn side(&self) -> bool {
+        self.kind == KIND_SIDE
+    }
+
+    /// The side record's bytes.
+    pub fn read_side(&self, input: &dyn At) -> io::Result<Vec<u8>> {
+        let mut data = vec![0; self.comp_len];
+        input.read_at(self.off, &mut data)?;
+        unpack_side(&Raw { kind: self.kind, raw_len: self.raw_len, crc: self.crc, data: &data })
+    }
+
+    /// The stream bytes the block copies from, if it is a reference block.
+    pub fn refers_to(&self, input: &dyn At, h: &Header) -> io::Result<Option<(u64, u64)>> {
+        if self.kind != KIND_REF {
+            return Ok(None);
+        }
+        let mut b = [0u8; 20];
+        let n = self.comp_len.min(20);
+        input.read_at(self.off, &mut b[..n])?;
+        stretch(&mut &b[..n], self.p, h.window).map(Some)
+    }
+}
+
+/// Reads the stretch of the stream a reference block at `p` copies from: within the window,
+/// wholly before the block.
+fn stretch(r: &mut &[u8], p: u64, window: u64) -> io::Result<(u64, u64)> {
+    let back = read_varint(r)?;
+    let len = read_varint(r)?;
+    if back > p || back > window || len > back || len > crate::refs::REF {
+        return Err(bad("corrupt block"));
+    }
+    Ok((p - back, p - back + len))
 }
 
 struct Raw<'a> {
@@ -658,15 +745,10 @@ fn unpack_side(b: &Raw<'_>) -> io::Result<Vec<u8>> {
 
 fn unpack_block(b: &Raw<'_>, p: u64, ring: Option<&crate::refs::DecRing>, threads: usize) -> io::Result<Vec<u8>> {
     let out = if b.kind == KIND_REF {
-        // the stretch it copies from: within the window, wholly before the block
         let mut r = b.data;
-        let back = read_varint(&mut r)?;
-        let len = read_varint(&mut r)?;
         let ring = ring.ok_or_else(|| bad("corrupt block"))?;
-        if back > p || back > ring.window || len > back || len > crate::refs::REF {
-            return Err(bad("corrupt block"));
-        }
-        let hist = ring.get(p - back, p - back + len, true);
+        let (s, e) = stretch(&mut r, p, ring.window)?;
+        let hist = ring.get(s, e, true);
         crate::lz::decompress_with(r, &hist, b.raw_len)
     } else {
         unpack_payload(b.kind, b.data, b.raw_len)
@@ -680,7 +762,12 @@ fn unpack_block(b: &Raw<'_>, p: u64, ring: Option<&crate::refs::DecRing>, thread
 
 /// Decompress the blocks from offset `at` of `input` into `out`. Returns bytes written.
 /// The calling thread only walks the block headers; workers read and decode the payloads.
-pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, threads: usize) -> io::Result<u64> {
+pub fn decompress(input: &dyn At, at: u64, h: &Header, out: &mut dyn Sink, threads: usize) -> io::Result<u64> {
+    decompress_blocks(input, None, at, h, out, threads)
+}
+
+/// `decompress`, or only the blocks `pick` (in order, with every block they refer to).
+pub fn decompress_blocks(input: &dyn At, pick: Option<&[Blk]>, mut at: u64, h: &Header, out: &mut dyn Sink, threads: usize) -> io::Result<u64> {
     let bs = h.block_size as usize;
     let threads = threads.max(1);
     // one block per thread, as the memory left beside the sink allows
@@ -693,7 +780,7 @@ pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, t
     let mut sp = 0u64;
     // Fast direct single-threaded path: avoids pipeline thread spawn, channel overhead,
     // and per-block header pread syscalls (1 MiB read-ahead cache cuts syscalls ~10x).
-    if workers == 1 && h.window == 0 {
+    if workers == 1 && h.window == 0 && pick.is_none() {
         let mut rcache: Vec<u8> = Vec::new();
         let mut rc_start = 0u64;
         let mut rc_end = 0u64;
@@ -762,7 +849,11 @@ pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, t
         workers
     };
     let ring = (h.window > 0).then(|| crate::refs::DecRing::new(h.window, (pool_workers * 3 + 2) as u64 * bs as u64));
+    if let (Some(g), Some(v)) = (&ring, pick) {
+        g.skip(v.iter().map(|b| (b.p, b.p + b.raw_len as u64)));
+    }
     let ring = &ring;
+    let mut nth = 0;
     par::pipeline(
         pool_workers,
         pool_workers * 2,
@@ -771,37 +862,15 @@ pub fn decompress(input: &dyn At, mut at: u64, h: &Header, out: &mut dyn Sink, t
             if done {
                 return Ok(None);
             }
-            // kind, two varints and the CRC fit in 25 bytes
-            let mut hb = [0u8; 25];
-            let n = (size.saturating_sub(at)).min(25) as usize;
-            input.read_at(at, &mut hb[..n])?;
-            let mut r = &hb[..n];
-            let kind = read_u8(&mut r)?;
-            if kind == KIND_END {
-                done = true;
-                return Ok(None);
+            if let Some(v) = pick {
+                nth += 1;
+                return Ok(v.get(nth - 1).copied());
             }
-            let raw_len = read_varint(&mut r)? as usize;
-            let comp_len = read_varint(&mut r)? as usize;
-            let max = if kind == KIND_SIDE { MAX_SIDE } else { bs.max(1) };
-            if raw_len > max || comp_len > raw_len + (1 << 16) || (raw_len == 0 && kind != KIND_SIDE) {
-                return Err(bad("corrupt block header"));
-            }
-            let mut c = [0u8; 4];
-            r.read_exact(&mut c)?;
-            let crc = u32::from_le_bytes(c);
-            let off = at + (n - r.len()) as u64;
-            at = off + comp_len as u64;
-            if at > size {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            let p = sp;
-            if kind != KIND_SIDE {
-                sp += raw_len as u64;
-            }
-            Ok(Some((kind, raw_len, crc, off, comp_len, p)))
+            let b = next_block(input, &mut at, &mut sp, h)?;
+            done = b.is_none();
+            Ok(b)
         },
-        |(kind, raw_len, crc, off, comp_len, p): (u8, usize, u32, u64, usize, u64)| {
+        |Blk { kind, raw_len, crc, off, comp_len, p }: Blk| {
             // each worker reads payloads into the same buffer: fresh memory for every
             // block made the kernel fault in new pages while copying
             thread_local! {

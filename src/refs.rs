@@ -204,6 +204,8 @@ struct DecRingState {
     done: u64,
     /// All currently retained decoded blocks keyed by start stream offset
     blocks: BTreeMap<u64, Arc<Buf>>,
+    /// Stretches that are never decoded (start, end): `done` passes over them
+    gaps: BTreeMap<u64, u64>,
 }
 
 /// Borrowed or assembled history slice returned by `DecRing::get`.
@@ -229,7 +231,7 @@ impl DecRing {
         DecRing {
             window,
             keep: window + span + REF,
-            st: Mutex::new(DecRingState { done: 0, blocks: BTreeMap::new() }),
+            st: Mutex::new(DecRingState { done: 0, blocks: BTreeMap::new(), gaps: BTreeMap::new() }),
             cv: Condvar::new(),
         }
     }
@@ -260,13 +262,26 @@ impl DecRing {
         false
     }
 
+    /// Before the first `put`: only the blocks at `v` (start, end; in order) will come.
+    pub fn skip(&self, v: impl Iterator<Item = (u64, u64)>) {
+        let mut st = self.st.lock().unwrap();
+        let mut p = 0;
+        for (s, e) in v {
+            if s > p {
+                st.gaps.insert(p, s);
+            }
+            p = e;
+        }
+        st.done = st.gaps.get(&0).copied().unwrap_or(0);
+    }
+
     /// Registers a decoded block `b` at stream offset `at` (zero copy).
     pub fn put(&self, at: u64, b: Arc<Buf>) {
         let mut st = self.st.lock().unwrap();
         st.blocks.insert(at, b);
         if at == st.done {
-            while let Some(blk) = st.blocks.get(&st.done) {
-                st.done += blk.len() as u64;
+            while let Some(end) = st.blocks.get(&st.done).map(|b| st.done + b.len() as u64).or_else(|| st.gaps.get(&st.done).copied()) {
+                st.done = end;
             }
         }
         // Evict blocks strictly older than `keep` before the contiguous prefix `done`

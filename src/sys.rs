@@ -619,8 +619,10 @@ pub fn open_mode(o: &mut std::fs::OpenOptions, p: &std::path::Path, mode: Option
     if let Some(m) = mode {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let m = if late_mode(m) { 0o600 } else { m };
+        // before the file is made: reading the umask changes it for a moment, for all threads
+        let cut = m & umask() != 0;
         let f = o.mode(m).open(p)?;
-        if m & umask() != 0 && f.set_permissions(std::fs::Permissions::from_mode(m)).is_err() {
+        if cut && f.set_permissions(std::fs::Permissions::from_mode(m)).is_err() {
             MODE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         return Ok(f);

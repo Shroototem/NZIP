@@ -117,15 +117,18 @@ pub struct OutDir {
 }
 
 impl OutDir {
-    pub fn create(dest: &Path, force: bool) -> io::Result<OutDir> {
+    /// With `inside`, what is written goes into the existing folder `dest`, and all of it is
+    /// kept in there (the folder above may be another file system, or not writable).
+    pub fn create(dest: &Path, force: bool, inside: bool) -> io::Result<OutDir> {
         if !force && dest.exists() {
             return Err(exists_err(dest));
         }
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
+        let beside = if inside { dest.join("nzip") } else { dest.to_path_buf() };
         for k in 0..1000 {
-            let tmp = temp_name(dest, k);
+            let tmp = temp_name(&beside, k);
             match fs::create_dir(&tmp) {
                 Ok(()) => {
                     register(&tmp, true);
@@ -199,7 +202,8 @@ fn merge(src: &Path, dst: &Path) -> io::Result<()> {
 /// Default archive name for `input`: `<name>.nz` next to it, never inside it, also for
 /// `.`, `..` and paths ending in a separator.
 pub fn archive_name(input: &Path) -> io::Result<PathBuf> {
-    let abs = fs::canonicalize(input)?;
+    // (Windows would add \\?\ to a canonical path; there an absolute one has no .. left)
+    let abs = if cfg!(windows) { std::path::absolute(input)? } else { fs::canonicalize(input)? };
     let name = abs.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| OsString::from("root"));
     let mut n = name;
     n.push(".nz");
@@ -226,6 +230,16 @@ pub fn unpack_name(archive: &Path) -> PathBuf {
 /// with status 130.
 pub fn install_handler() {
     imp::install();
+}
+
+/// Stops nzip as an interruption does once its input ends: the window that started it is
+/// gone, or wants it to stop.
+pub fn stop_with_input() {
+    let _ = crate::par::spawn("nzip-input", || {
+        while matches!(io::Read::read(&mut io::stdin(), &mut [0; 64]), Ok(1..)) {}
+        cleanup_all();
+        std::process::exit(130);
+    });
 }
 
 #[cfg(unix)]

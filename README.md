@@ -5,8 +5,19 @@ stays inside a memory budget, so it also runs on low-RAM machines and on inputs 
 size (files or folders, 100 GB+).
 
 ```
+nzip <file|folder> [out.nz]             compress it (default output: <input>.nz)
+nzip <archive.nz>                       open it in a window
+nzip <archive.nz> <out>                 extract it
+nzip                                    open the window
+```
+
+nzip sees by itself whether it was given an archive (by its content, not its name). To say
+what to do instead, for example to test an archive or in a script:
+
+```
 nzip a [flags] <file|folder> [out.nz]   archive (default output: <input>.nz)
 nzip x [flags] <archive.nz> [out]       extract a file or folder
+nzip l [flags] <archive.nz>             list what the archive holds
 nzip t [flags] <archive.nz>             test integrity
 nzip info                               show detected hardware
 ```
@@ -15,12 +26,35 @@ For example `nzip a -pf "folder/file.txt" ~/path/file.nz`. Flags go anywhere aft
 command and single-letter flags combine (`-pf` is `-p -f`); the output path can be given
 as the second path or with `-o PATH`, and paths after `--` are never read as flags.
 
+The window (`nzip`, or `nzip <archive.nz>`, also when a file manager opens one with nzip)
+works the same way: drop or open anything, and an archive is shown while any other file or
+folder is compressed, beside it. Look through an archive's folders and drag files and folders
+out, onto a folder or the desktop, to extract them there; or use the buttons, with progress
+and a Stop button. It uses the system's own
+controls (GTK 3 on Linux), loaded only then; without a desktop, nzip is the command-line
+program alone.
+
+To get only some of an archived folder, name the files or folders with `-i`, as `nzip l`
+shows them:
+
+```
+nzip l backup.nz                                 everything in it: size and path
+nzip l backup.nz -i photos/2024                  only that folder
+nzip x backup.nz -i photos/2024/cat.jpg          that file, as cat.jpg beside the archive
+nzip x backup.nz -i photos/2024 -o ~/old         that folder, as ~/old
+nzip x backup.nz some -i notes.txt -i photos     both, with their paths, in the folder some
+```
+
+Listing reads only the index, and extracting unpacks only the blocks that hold the chosen
+files, so a file comes out of an archive of tens of gigabytes in a second or two.
+
 | Flag | Meaning |
 |---|---|
 | `-p`, `--progress` | progress bar with speed, ETA and the compression ratio so far |
 | `-f`, `--force` | overwrite existing output |
 | `-v`, `--verbose` | per-block sizes, peak RAM |
 | `-o PATH` | output path |
+| `-i PATH`, `--include PATH` | with `x` and `l`: only this file or folder of the archive (can be repeated) |
 | `-T N` | exact thread count (overrides `--cpu`) |
 | `--cpu PCT` | share of logical CPUs to use (default 99) |
 | `--priority P` | `low` (default), `idle` or `normal`: how much nzip yields to other programs |

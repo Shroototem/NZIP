@@ -6,6 +6,8 @@ mod container;
 mod dedup;
 mod disk;
 mod filter;
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
+mod gui;
 mod lz;
 mod outfile;
 mod par;
@@ -21,7 +23,7 @@ mod unity;
 
 use container::{FLAG_DIR, Options};
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -29,9 +31,21 @@ const USAGE: &str = "\
 nzip 1.0 - fast lossless compressor
 
 USAGE:
+  nzip <file|folder> [out.nz]             compress it (default output: <input>.nz)
+  nzip <archive.nz>                       open a window to look into it and extract
+  nzip <archive.nz> <out>                 extract it
+  nzip                                    open the window; what is dropped on it or
+                                          opened is compressed, or shown if an archive
+
+  Or say what to do:
   nzip a [flags] <file|folder> [out.nz]   archive (default output: <input>.nz)
   nzip x [flags] <archive.nz> [out]       extract (default output: the archive's name
                                           without .nz)
+  nzip x [flags] <archive.nz> [out] -i PATH
+                                          extract only this file or folder of the archive
+                                          (default output: its own name); with several -i,
+                                          they go into the folder [out]
+  nzip l [flags] <archive.nz>             list what the archive holds (-i PATH: only that)
   nzip t [flags] <archive.nz>             test archive integrity
   nzip info                               show detected hardware
 
@@ -43,6 +57,8 @@ FLAGS:
   -f, --force     overwrite existing output
   -v, --verbose   per-block sizes, peak RAM
   -o PATH         output path
+  -i PATH, --include PATH
+                  only this file or folder, as `nzip l` shows it (can be repeated)
   -T N            exact number of threads (overrides --cpu)
   --cpu PCT       share of logical CPUs to use, 1-100 (default 99, so the desktop
                   keeps a core)
@@ -60,7 +76,13 @@ struct Args {
     cmd: String,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
+    /// paths in the archive to list or extract (none: all)
+    picks: Vec<String>,
     threads: usize,
+    /// the folder in the archive that holds all `picks`, which come out without its path
+    base: String,
+    /// they go right into the existing folder `output`
+    into: bool,
     progress: bool,
     force: bool,
     verbose: bool,
@@ -72,15 +94,20 @@ fn pct<T: std::str::FromStr + PartialOrd + From<u8>>(v: Option<String>, name: &s
 }
 
 fn parse() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
-    let cmd = match it.next().as_deref() {
-        Some(c @ ("a" | "x" | "t" | "info")) => c.to_string(),
+    let mut it = std::env::args().skip(1).peekable();
+    let cmd = match it.peek().map(String::as_str) {
+        Some(c @ ("a" | "x" | "l" | "t" | "info")) => c.to_string(),
         #[cfg(feature = "tune")]
         Some("bench") => "bench".to_string(),
         None | Some("-h" | "--help" | "help") => return Err(USAGE.to_string()),
-        Some(c) => return Err(format!("unknown command {c}: use a, x, t or info")),
+        // no command: the input tells (below)
+        Some(_) => String::new(),
     };
-    let mut a = Args { cmd, input: None, output: None, threads: 0, progress: false, force: false, verbose: false, priority: sys::Priority::Low };
+    let auto = cmd.is_empty();
+    if !auto {
+        it.next();
+    }
+    let mut a = Args { cmd, input: None, output: None, picks: Vec::new(), base: String::new(), into: false, threads: 0, progress: false, force: false, verbose: false, priority: sys::Priority::Low };
     let mut cpu_pct = 99usize;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut flags = true;
@@ -100,8 +127,27 @@ fn parse() -> Result<Args, String> {
                 "progress" => a.progress = true,
                 "force" => a.force = true,
                 "verbose" => a.verbose = true,
+                // started by the window: it reads what to extract from its input, and stops
+                // when that ends
+                "window" if !auto => {
+                    a.progress = true;
+                    let mut list = io::stdin().lock();
+                    let mut next = || {
+                        let mut v = Vec::new();
+                        io::BufRead::read_until(&mut list, 0, &mut v).ok().filter(|_| v.pop() == Some(0))?;
+                        String::from_utf8(v).ok()
+                    };
+                    a.base = next().ok_or("--window is for nzip's own use")?;
+                    while let Some(p) = next().filter(|p| !p.is_empty()) {
+                        a.picks.push(p);
+                    }
+                    drop(list);
+                    outfile::stop_with_input();
+                }
+                "into" if !auto => a.into = true,
                 "help" => return Err(USAGE.to_string()),
                 "output" => a.output = Some(val().ok_or("--output needs a path")?.into()),
+                "include" => a.picks.push(archive::pick::clean(&val().ok_or("--include needs a path in the archive")?)),
                 "threads" => a.threads = val().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("--threads needs a number")?,
                 "cpu" => cpu_pct = pct(val(), "--cpu")?,
                 "ram" => sys::set_ram_share(pct(val(), "--ram")?),
@@ -117,7 +163,7 @@ fn parse() -> Result<Args, String> {
                 _ => return Err(format!("unknown option {x}")),
             }
         } else {
-            // single-letter flags, combined: -pfv; -o and -T take the rest of the group
+            // single-letter flags, combined: -pfv; -o, -i and -T take the rest of the group
             // or, when nothing follows them, the next argument
             let group = &x[1..];
             for (i, c) in group.char_indices() {
@@ -126,11 +172,13 @@ fn parse() -> Result<Args, String> {
                     'f' => a.force = true,
                     'v' => a.verbose = true,
                     'h' => return Err(USAGE.to_string()),
-                    'o' | 'T' => {
+                    'o' | 'i' | 'T' => {
                         let rest = &group[i + 1..];
                         let v = if rest.is_empty() { it.next() } else { Some(rest.to_string()) };
                         if c == 'o' {
                             a.output = Some(v.ok_or("-o needs a path")?.into());
+                        } else if c == 'i' {
+                            a.picks.push(archive::pick::clean(&v.ok_or("-i needs a path in the archive")?));
                         } else {
                             a.threads = v.and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("-T needs a number")?;
                         }
@@ -141,9 +189,18 @@ fn parse() -> Result<Args, String> {
             }
         }
     }
+    if auto {
+        let Some(p) = paths.first() else { return Err("no file or folder given".into()) };
+        if !p.exists() {
+            return Err(format!("no such file, folder or command: {}", p.display()));
+        }
+        a.cmd = if container::is_archive(p) { "x" } else { "a" }.to_string();
+        // (it may have been dropped on nzip: something should be seen to happen)
+        a.progress |= io::IsTerminal::is_terminal(&io::stderr());
+    }
     let max_paths = match a.cmd.as_str() {
         "info" => 0,
-        "t" => 1,
+        "l" | "t" => 1,
         #[cfg(feature = "tune")]
         "bench" => 1,
         _ if a.output.is_some() => 1,
@@ -152,6 +209,9 @@ fn parse() -> Result<Args, String> {
     if paths.len() > max_paths {
         let extra = paths[max_paths..].iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" ");
         return Err(format!("unexpected argument {extra}"));
+    }
+    if !a.picks.is_empty() && !matches!(a.cmd.as_str(), "x" | "l") {
+        return Err("-i only goes with x and l".into());
     }
     let mut paths = paths.into_iter();
     a.input = paths.next();
@@ -178,6 +238,18 @@ fn check_len(n: u64, total: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn mode_warning() {
+    let fails = sys::MODE_FAILS.load(std::sync::atomic::Ordering::Relaxed);
+    if fails > 0 {
+        eprintln!("nzip: warning: the permissions of {fails} files or folders could not be set");
+    }
+}
+
+/// For an archive of one file, which has no names inside.
+fn no_picks(picks: &[String]) -> io::Result<()> {
+    if picks.is_empty() { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive holds a single file: extract it without -i")) }
+}
+
 fn run(a: Args) -> io::Result<()> {
     let opts = Options { threads: a.threads, verbose: a.verbose };
         match a.cmd.as_str() {
@@ -199,7 +271,9 @@ fn run(a: Args) -> io::Result<()> {
                 // the plan grows round by round beside the compressor: packing starts as
                 // soon as the first files are read
                 let total: u64 = entries.iter().map(|e| e.size).sum();
-                let job = progress::Job::samples(entries.iter().map(|e| (e.path.as_path(), e.size)), total, a.progress);
+                let files: Vec<_> = entries.iter().filter(|_| a.progress).map(|e| (e.path.as_path(), e.size)).collect();
+                let job = progress::Job::samples(&files, total);
+                drop(files);
                 let bar = progress::start("archiving", total, job, a.progress);
                 let plan = archive::Plan::default();
                 let mode = sys::mode(&std::fs::metadata(&input)?);
@@ -226,7 +300,7 @@ fn run(a: Args) -> io::Result<()> {
                 let f = File::open(&input)?;
                 let m = f.metadata()?;
                 let total = m.len();
-                let job = progress::Job::samples(std::iter::once((input.as_path(), total)), total, a.progress);
+                let job = progress::Job::samples(&[(input.as_path(), total)][..a.progress as usize], total);
                 let bar = progress::start("archiving", total, job, a.progress);
                 let st = container::compress(&container::FileSource(f, total), 0, sys::mode(&m), &mut out, &opts)?;
                 drop(bar);
@@ -253,6 +327,40 @@ fn run(a: Args) -> io::Result<()> {
                 opts.threads
             );
         }
+        "l" => {
+            let input = a.input.clone().unwrap_or_default();
+            let f = File::open(&input)?;
+            let r = container::AtFile(f, std::fs::metadata(&input)?.len());
+            let (h, at) = container::open(&r)?;
+            let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
+            let sum = if h.flags & FLAG_DIR != 0 {
+                archive::pick::Index::read(&r, at, &h)?.list(&a.picks, &mut out)
+            } else {
+                no_picks(&a.picks)?;
+                writeln!(out, "{:>15}  {}", h.total, outfile::unpack_name(&input).file_name().unwrap_or_default().to_string_lossy()).map(|_| (1, 0, h.total))
+            };
+            match sum.and_then(|s| out.flush().map(|_| s)) {
+                Ok((files, dirs, bytes)) => eprintln!("{}: {files} files, {dirs} folders, {bytes} bytes (archive: {} bytes)", input.display(), r.1),
+                // the reader (`| head`) has seen enough
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(e) => return Err(e),
+            }
+        }
+        "x" if !a.picks.is_empty() => {
+            let input = a.input.clone().unwrap_or_default();
+            let t0 = Instant::now();
+            let f = File::open(&input)?;
+            let r = container::AtFile(f, std::fs::metadata(&input)?.len());
+            let (h, at) = container::open(&r)?;
+            if h.flags & FLAG_DIR == 0 {
+                no_picks(&a.picks)?;
+            }
+            let ix = archive::pick::Index::read(&r, at, &h)?;
+            let (out, bytes) = archive::pick::extract(&r, &input, &h, &ix, &a.picks, &a.base, a.into, a.output.clone(), a.force, a.threads, a.progress)?;
+            mode_warning();
+            let us = t0.elapsed().as_micros();
+            eprintln!("{} -> {}: {bytes} bytes OK in {}s, {} MB/s", input.display(), out.display(), sys::fixed(us, 1_000_000, 2), sys::fixed(bytes as u128, us, 2));
+        }
         "x" | "t" => {
             let input = a.input.clone().unwrap_or_default();
             let test = a.cmd == "t";
@@ -268,7 +376,7 @@ fn run(a: Args) -> io::Result<()> {
             } else {
                 let out_path = a.output.clone().unwrap_or_else(|| outfile::unpack_name(&input));
                 if h.flags & FLAG_DIR != 0 {
-                    let guard = outfile::OutDir::create(&out_path, a.force)?;
+                    let guard = outfile::OutDir::create(&out_path, a.force, false)?;
                     disk::watch(guard.temp_path());
                     if h.mode.is_some() {
                         // nobody else sees the files before their permissions are set
@@ -297,10 +405,7 @@ fn run(a: Args) -> io::Result<()> {
                 }
             };
             drop(bar);
-            let fails = sys::MODE_FAILS.load(std::sync::atomic::Ordering::Relaxed);
-            if fails > 0 {
-                eprintln!("nzip: warning: the permissions of {fails} files or folders could not be set");
-            }
+            mode_warning();
             if n != h.total {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("size mismatch: {n} != {}", h.total)));
             }
@@ -356,7 +461,7 @@ fn run(a: Args) -> io::Result<()> {
 
 /// Archiving with its buffers in huge pages: glibc's malloc only puts its memory in 2 MB
 /// pages when asked as the program starts (the glibc.malloc.hugetlb tunable, read from the
-/// environment), so `nzip a` starts itself once more with it set. Far fewer page faults, and
+/// environment), so archiving starts nzip once more with it set. Far fewer page faults, and
 /// the memory goes back in 2 MB pieces at exit (that alone took 15-20 ms). Not for
 /// extracting or testing (their reused buffers ran 4% slower in huge pages), and left alone
 /// if the tunable is set already.
@@ -365,9 +470,6 @@ fn huge_malloc() {
     use std::ffi::{CString, c_char};
     use std::os::unix::ffi::OsStringExt;
     const T: &str = "glibc.malloc.hugetlb";
-    if std::env::args_os().nth(1).is_none_or(|c| c != "a") {
-        return;
-    }
     let mut v = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
     if v.to_string_lossy().contains(T) {
         return;
@@ -392,10 +494,26 @@ fn huge_malloc() {
 
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    huge_malloc();
-    outfile::install_handler();
-    sys::no_throttle();
-    sys::raise_open_files();
+    if std::env::args_os().nth(1).is_some_and(|c| c == "a") {
+        huge_malloc();
+    }
+    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
+    {
+        // no argument, or only an archive: the window
+        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        let command = |p: &PathBuf| ["a", "x", "l", "t", "info", "help", "bench"].iter().any(|c| p.as_os_str() == *c);
+        match &args[..] {
+            [] if gui::run(None) => return,
+            [p] if !command(p) && container::is_archive(p) => {
+                if !gui::run(std::path::absolute(p).ok()) {
+                    eprintln!("nzip: cannot open a window here (nzip l lists the archive, nzip x extracts it)");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     let a = match parse() {
         Ok(a) => a,
         Err(e) if e == USAGE => {
@@ -407,6 +525,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // (known only now if no command was given)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if a.cmd == "a" {
+        huge_malloc();
+    }
+    outfile::install_handler();
+    sys::no_throttle();
+    sys::raise_open_files();
     sys::set_priority(a.priority);
     let verbose = a.verbose;
     par::set_threads(a.threads);

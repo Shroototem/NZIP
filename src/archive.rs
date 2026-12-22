@@ -41,6 +41,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::pool::Buf;
 
+pub mod pick;
+
 /// Bit of an entry's kind byte: its permission bits follow the path.
 const MODE: u8 = 0x80;
 
@@ -1572,17 +1574,23 @@ struct Target {
     path: PathBuf,
     dir: bool,
     mode: Option<u32>,
+    /// written in parts and maybe opened more than once: what is there stays
+    part: bool,
     file: std::sync::OnceLock<File>,
     making: Mutex<()>,
 }
 
 impl Target {
     fn new(path: PathBuf, dir: bool, mode: Option<u32>) -> Arc<Target> {
-        Arc::new(Target { path, dir, mode, file: std::sync::OnceLock::new(), making: Mutex::new(()) })
+        Arc::new(Target { path, dir, mode, part: false, file: std::sync::OnceLock::new(), making: Mutex::new(()) })
+    }
+
+    fn part(path: PathBuf, mode: Option<u32>) -> Arc<Target> {
+        Arc::new(Target { path, dir: false, mode, part: true, file: std::sync::OnceLock::new(), making: Mutex::new(()) })
     }
 
     fn open(f: File) -> Arc<Target> {
-        Arc::new(Target { path: PathBuf::new(), dir: false, mode: None, file: std::sync::OnceLock::from(f), making: Mutex::new(()) })
+        Arc::new(Target { path: PathBuf::new(), dir: false, mode: None, part: false, file: std::sync::OnceLock::from(f), making: Mutex::new(()) })
     }
 
     /// The open file, created on first use (a folder: created, None).
@@ -1598,7 +1606,7 @@ impl Target {
         if let Some(f) = self.file.get() {
             return Ok(Some(f));
         }
-        let create = || crate::sys::open_mode(File::options().write(true).create(true).truncate(true), &self.path, self.mode);
+        let create = || crate::sys::open_mode(File::options().write(true).create(true).truncate(!self.part), &self.path, self.mode);
         let f = match create() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(d) = self.path.parent() {
