@@ -19,8 +19,8 @@ use crate::seqc::{REPS, Seq};
 
 pub const PROB_BITS: u32 = 11;
 pub const SCALE: u32 = 1 << PROB_BITS; // 2048
-const MASK: u32 = SCALE - 1;
-const RANS_L: u32 = 1 << 16;
+pub(crate) const MASK: u32 = SCALE - 1;
+pub(crate) const RANS_L: u32 = 1 << 16;
 
 /// First literals after a match coded as deltas in `MODE_DELTA`.
 pub const DLIT: usize = 8;
@@ -39,7 +39,7 @@ const SEG_TARGET: usize = 256 << 10;
 const MAX_SEGS: usize = 8;
 
 /// Miller-Madow finite-sample entropy bias per degree of freedom: 4096 / (2 * ln(2)) ≈ 2955.
-const MM_Q12: u64 = 2955;
+pub(crate) const MM_Q12: u64 = 2955;
 
 /// Delta class of the previous `d1` difference (0, ±1, small, large).
 pub const D1_CLASS: [u8; 256] = {
@@ -61,7 +61,7 @@ pub const D1_CLASS: [u8; 256] = {
 /// Deterministic log2(x) * 4096 for x >= 1 (12 fractional bits, accurate to ~0.002 bits).
 /// Used only for mode selection and clustering so output is identical on every CPU.
 #[inline(always)]
-fn log2_q12(x: u64) -> u64 {
+pub(crate) fn log2_q12(x: u64) -> u64 {
     debug_assert!(x > 0);
     let e = 63 - x.leading_zeros() as u64;
     // Top 8 fractional bits -> 256-entry exact table
@@ -95,7 +95,7 @@ const LOG2_FRAC: [u16; 256] = {
 
 /// Shannon entropy of histogram `f` in Q12 bits (bits * 4096).
 #[inline(never)]
-fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
+pub(crate) fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
     let mut tot = 0u64;
     let mut nz = 0usize;
     for &c in f {
@@ -119,10 +119,22 @@ fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
 
 // ---------------------------------------------------------------- frequency normalization & tables
 
-/// Normalizes symbol counts to sum to `SCALE` (2048), keeping >= 1 for every nonzero symbol.
+/// Precomputed `ceil(2^63 / freq)` for `freq in 1..=2048` (zero 128-bit divisions at runtime!).
+const RCP_2048: [u64; 2049] = {
+    let mut t = [0u64; 2049];
+    let mut f = 1usize;
+    while f <= 2048 {
+        t[f] = (((1u128 << 63) + f as u128 - 1) / f as u128) as u64;
+        f += 1;
+    }
+    t
+};
+
+/// Normalizes symbol counts to sum to `1 << PB` (`PB` in `{10, 11}`), keeping >= 1 for every nonzero symbol.
 /// Returns all zeros if `counts` is all zeros.
 #[inline(never)]
-fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
+pub(crate) fn normalize_pb<const PB: u32>(counts: &[u32; 256]) -> [u16; 256] {
+    let scale = 1u32 << PB;
     let mut norm = [0u16; 256];
     let mut tot = 0u64;
     let mut nz = 0usize;
@@ -138,7 +150,7 @@ fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
         return norm;
     }
     if nz == 1 {
-        norm[last_s] = SCALE as u16;
+        norm[last_s] = scale as u16;
         return norm;
     }
     let mut sum = 0i32;
@@ -146,23 +158,22 @@ fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
     let mut na = 0usize;
     for (s, &c) in counts.iter().enumerate() {
         if c > 0 {
-            let v = ((c as u64 * SCALE as u64 + tot / 2) / tot).max(1) as u16;
+            let v = ((c as u64 * scale as u64 + tot / 2) / tot).max(1) as u16;
             norm[s] = v;
             sum += v as i32;
             active[na] = s as u8;
             na += 1;
         }
     }
-    // Adjust sum to exactly SCALE minimizing KL error (exact integer math)
-    while sum < SCALE as i32 {
+    // Adjust sum to exactly `scale` minimizing KL error (exact integer math; counts < 2^26, norm <= 2048 -> fits u64!)
+    while sum < scale as i32 {
         let mut best_s = active[0] as usize;
-        let mut best_num = 0u128;
-        let mut best_den = 1u128;
+        let mut best_num = 0u64;
+        let mut best_den = 1u64;
         for &sa in &active[..na] {
             let s = sa as usize;
-            // Gain of bumping norm[s] -> norm[s]+1 is roughly counts[s] / norm[s]
-            let num = counts[s] as u128;
-            let den = norm[s] as u128;
+            let num = counts[s] as u64;
+            let den = norm[s] as u64;
             if num * best_den > best_num * den {
                 best_num = num;
                 best_den = den;
@@ -172,18 +183,17 @@ fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
         norm[best_s] += 1;
         sum += 1;
     }
-    while sum > SCALE as i32 {
+    while sum > scale as i32 {
         let mut best_s = usize::MAX;
-        let mut best_num = u128::MAX;
-        let mut best_den = 1u128;
+        let mut best_num = u64::MAX;
+        let mut best_den = 1u64;
         for &sa in &active[..na] {
             let s = sa as usize;
             if norm[s] <= 1 {
                 continue;
             }
-            // Loss of decrementing norm[s] -> norm[s]-1 is roughly counts[s] / (norm[s] - 1)
-            let num = counts[s] as u128;
-            let den = (norm[s] - 1) as u128;
+            let num = counts[s] as u64;
+            let den = (norm[s] - 1) as u64;
             if best_s == usize::MAX || num * best_den < best_num * den {
                 best_num = num;
                 best_den = den;
@@ -196,17 +206,23 @@ fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
     norm
 }
 
-/// Serializes one normalized 11-bit table compactly (byte-aligned).
+#[inline(always)]
+pub(crate) fn normalize_11(counts: &[u32; 256]) -> [u16; 256] {
+    normalize_pb::<11>(counts)
+}
+
+/// Serializes one normalized `PB`-bit table (`PB in {10, 11}`) compactly (byte-aligned).
 /// Format:
 /// - `0x00`: empty (unused context, all zeros)
-/// - `0x01, sym`: single symbol with freq 2048
-/// - `0x02, ...`: stream stopping as soon as cumulative sum reaches 2048:
+/// - `0x01, sym`: single symbol with freq `1 << PB`
+/// - `0x02, ...`: stream stopping as soon as cumulative sum reaches `1 << PB`:
 ///   - `0..=63`: `b + 1` consecutive zeros
-///   - `64..=71`: 2-byte freq `((b - 64) << 8) | next_byte` (1..=2047)
+///   - `64..=71`: 2-byte freq `((b - 64) << 8) | next_byte`
 ///   - `72..=127`: `b - 70` consecutive ones (`2..=57` symbols with freq 1)
 ///   - `128..=255`: single freq `b - 127` (`1..=128`)
 #[inline(never)]
-fn write_table(out: &mut Vec<u8>, norm: &[u16; 256]) {
+pub(crate) fn write_table_pb<const PB: u32>(out: &mut Vec<u8>, norm: &[u16; 256]) {
+    let scale = 1u32 << PB;
     let mut sum = 0u32;
     let mut nz = 0usize;
     let mut last_s = 0usize;
@@ -229,7 +245,7 @@ fn write_table(out: &mut Vec<u8>, norm: &[u16; 256]) {
     out.push(2);
     let mut acc = 0u32;
     let mut i = 0usize;
-    while i < 256 && acc < SCALE {
+    while i < 256 && acc < scale {
         let f = norm[i];
         if f == 0 {
             let mut run = 1usize;
@@ -263,11 +279,17 @@ fn write_table(out: &mut Vec<u8>, norm: &[u16; 256]) {
             i += 1;
         }
     }
-    debug_assert_eq!(acc, SCALE);
+    debug_assert_eq!(acc, scale);
 }
 
-/// Reads one normalized 11-bit table written by `write_table`.
-fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
+#[inline(always)]
+pub(crate) fn write_table(out: &mut Vec<u8>, norm: &[u16; 256]) {
+    write_table_pb::<11>(out, norm);
+}
+
+/// Reads one normalized `PB`-bit table written by `write_table_pb::<PB>`.
+pub(crate) fn read_table_pb<const PB: u32>(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
+    let scale = 1u32 << PB;
     let e = || "corrupt literal table".to_string();
     norm.fill(0);
     let (&tag, rest) = r.split_first().ok_or_else(e)?;
@@ -277,13 +299,13 @@ fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
         1 => {
             let (&s, rest) = r.split_first().ok_or_else(e)?;
             *r = rest;
-            norm[s as usize] = SCALE as u16;
+            norm[s as usize] = scale as u16;
             Ok(())
         }
         2 => {
             let mut acc = 0u32;
             let mut i = 0usize;
-            while acc < SCALE {
+            while acc < scale {
                 if i >= 256 {
                     return Err(e());
                 }
@@ -295,7 +317,7 @@ fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
                     let (&lo, rest) = r.split_first().ok_or_else(e)?;
                     *r = rest;
                     let f = (((b - 64) as u16) << 8) | lo as u16;
-                    if f == 0 || acc + f as u32 > SCALE {
+                    if f == 0 || acc + f as u32 > scale {
                         return Err(e());
                     }
                     norm[i] = f;
@@ -303,7 +325,7 @@ fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
                     i += 1;
                 } else if b < 128 {
                     let run = (b - 70) as usize;
-                    if i + run > 256 || acc + run as u32 > SCALE {
+                    if i + run > 256 || acc + run as u32 > scale {
                         return Err(e());
                     }
                     for k in 0..run {
@@ -313,7 +335,7 @@ fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
                     i += run;
                 } else {
                     let f = (b - 127) as u16;
-                    if acc + f as u32 > SCALE {
+                    if acc + f as u32 > scale {
                         return Err(e());
                     }
                     norm[i] = f;
@@ -321,7 +343,7 @@ fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
                     i += 1;
                 }
             }
-            if i > 256 || acc != SCALE {
+            if i > 256 || acc != scale {
                 return Err(e());
             }
             Ok(())
@@ -330,48 +352,57 @@ fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
     }
 }
 
-/// Encoder per-symbol entry for branchless division-free 11-bit rANS (16 bytes).
+#[inline(always)]
+pub(crate) fn read_table(r: &mut &[u8], norm: &mut [u16; 256]) -> Result<(), String> {
+    read_table_pb::<11>(r, norm)
+}
+
+/// Encoder per-symbol entry for branchless division-free 10/11-bit rANS (16 bytes).
 #[derive(Clone, Copy, Default)]
-struct EncSym {
+pub(crate) struct EncSym {
     /// Reciprocal `ceil(2^63 / freq)`; with `x < 2^32`, `(((x as u64) << 1) as u128 * rcp as u128) >> 64 == x / freq`.
-    /// When `freq == SCALE` (2048), `rcp = 1 << 52` and `neg_freq = 0` so `x + 0 + q * 0 == x` identically!
-    rcp: u64,
-    /// `((freq as u32) << 21) - 1`, or `u32::MAX` when `freq == 2048` (`x > max_x` triggers renorm).
-    max_x: u32,
-    /// `SCALE - freq` (so `(q << 11) + cum + (x - q * freq) == x + cum + q * neg_freq`, saving 2 ops!)
-    neg_freq: u16,
-    cum: u16,
+    pub(crate) rcp: u64,
+    /// `(((RANS_L >> PB) << 16) * freq) - 1`, or `u32::MAX` when `freq == (1 << PB)`.
+    pub(crate) max_x: u32,
+    /// `scale - freq` (so `(q << PB) + cum + (x - q * freq) == x + cum + q * neg_freq`, saving 2 ops!)
+    pub(crate) neg_freq: u16,
+    pub(crate) cum: u16,
 }
 
 impl EncSym {
     #[inline(always)]
-    fn from_freq(freq: u16, cum: u16) -> EncSym {
+    fn from_freq_pb<const PB: u32>(freq: u16, cum: u16) -> EncSym {
+        let scale = 1u32 << PB;
         if freq == 0 {
             return EncSym::default();
         }
-        if freq == SCALE as u16 {
-            return EncSym { rcp: 1u64 << 52, max_x: u32::MAX, neg_freq: 0, cum: 0 };
+        if freq as u32 == scale {
+            return EncSym { rcp: RCP_2048[freq as usize], max_x: u32::MAX, neg_freq: 0, cum: 0 };
         }
-        let f = freq as u128;
-        let rcp = (((1u128 << 63) + f - 1) / f) as u64;
-        EncSym { rcp, max_x: ((freq as u32) << 21) - 1, neg_freq: SCALE as u16 - freq, cum }
+        let max_x = (((RANS_L as u64 >> PB) << 16) * (freq as u64) - 1) as u32;
+        EncSym { rcp: RCP_2048[freq as usize], max_x, neg_freq: scale as u16 - freq, cum }
     }
 }
 
 #[inline(never)]
-fn build_enc_table(norm: &[u16; 256], out: &mut [EncSym; 256]) {
+pub(crate) fn build_enc_table_pb<const PB: u32>(norm: &[u16; 256], out: &mut [EncSym; 256]) {
     let mut cum = 0u16;
     for s in 0..256 {
         let f = norm[s];
-        out[s] = EncSym::from_freq(f, cum);
+        out[s] = EncSym::from_freq_pb::<PB>(f, cum);
         cum += f;
     }
 }
 
-/// Fills one context's 2048-entry decode table: `(sym << 24) | (bias << 12) | freq`.
+#[inline(always)]
+pub(crate) fn build_enc_table(norm: &[u16; 256], out: &mut [EncSym; 256]) {
+    build_enc_table_pb::<11>(norm, out);
+}
+
+/// Fills one context's `(1 << PB)`-entry decode table: `(sym << 24) | (bias << 12) | freq`.
 /// Unused contexts (sum == 0) fill with `0` (detected as corrupt if ever queried).
-fn build_dec_table(norm: &[u16; 256], out: &mut [u32]) {
-    debug_assert_eq!(out.len(), SCALE as usize);
+pub(crate) fn build_dec_table_pb<const PB: u32>(norm: &[u16; 256], out: &mut [u32]) {
+    debug_assert_eq!(out.len(), 1usize << PB);
     let mut pos = 0usize;
     for (s, &f) in norm.iter().enumerate() {
         if f == 0 {
@@ -380,7 +411,7 @@ fn build_dec_table(norm: &[u16; 256], out: &mut [u32]) {
         let f = f as usize;
         let base = ((s as u32) << 24) | (f as u32);
         for bias in 0..f {
-            // safety: sum of norm == 2048 == out.len()
+            // safety: sum of norm == out.len()
             unsafe { *out.get_unchecked_mut(pos + bias) = base | ((bias as u32) << 12) };
         }
         pos += f;
@@ -388,6 +419,338 @@ fn build_dec_table(norm: &[u16; 256], out: &mut [u32]) {
     if pos == 0 {
         out.fill(0);
     }
+}
+
+#[inline(always)]
+pub(crate) fn build_dec_table(norm: &[u16; 256], out: &mut [u32]) {
+    build_dec_table_pb::<11>(norm, out);
+}
+
+// ---------------------------------------------------------------- 16-state AVX2/scalar Order-0 rANS
+
+fn append_words_rev(words: &[u16], out: &mut Vec<u8>) {
+    let nw = words.len();
+    let base = out.len();
+    out.reserve(nw * 2);
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(base);
+        let mut src = words.as_ptr().add(nw);
+        let mut rem = nw;
+        #[cfg(target_endian = "little")]
+        while rem >= 4 {
+            src = src.sub(4);
+            let w = (src as *const u64).read_unaligned();
+            let r = w.rotate_left(32);
+            let rev = ((r & 0x0000_FFFF_0000_FFFF) << 16) | ((r >> 16) & 0x0000_FFFF_0000_FFFF);
+            (dst as *mut u64).write_unaligned(rev);
+            dst = dst.add(8);
+            rem -= 4;
+        }
+        while rem > 0 {
+            src = src.sub(1);
+            (dst as *mut u16).write_unaligned((*src).to_le());
+            dst = dst.add(2);
+            rem -= 1;
+        }
+        out.set_len(base + nw * 2);
+    }
+}
+
+/// Order-0 branchless 16-state rANS encoder matching the dual-vector AVX2 16-state decoder.
+pub(crate) fn rans16_encode_o0(syms: &[u8], enc_tbl: &[EncSym; 256], words: &mut Vec<u16>, out: &mut Vec<u8>) {
+    let n = syms.len();
+    words.clear();
+    words.reserve(n + 16);
+    let w_start = words.as_mut_ptr();
+    let mut wp = w_start;
+    let mut states = [RANS_L; 16];
+    let mut i = n;
+    unsafe {
+        let sp = syms.as_ptr();
+        while (i & 15) != 0 {
+            i -= 1;
+            let st = i & 15;
+            states[st] = rans_put_raw(states[st], enc_tbl.get_unchecked(*sp.add(i) as usize), &mut wp);
+        }
+        while i >= 16 {
+            i -= 16;
+            for pair in (0..8usize).rev() {
+                let hi = pair * 2 + 1;
+                let lo = pair * 2;
+                let e_hi = enc_tbl.get_unchecked(*sp.add(i + hi) as usize);
+                let e_lo = enc_tbl.get_unchecked(*sp.add(i + lo) as usize);
+                let (ns_hi, ns_lo) = rans_put_pair(states[hi], e_hi, states[lo], e_lo, &mut wp);
+                states[hi] = ns_hi;
+                states[lo] = ns_lo;
+            }
+        }
+        let nw = wp.offset_from(w_start) as usize;
+        words.set_len(nw);
+    }
+    out.reserve(64 + 5 + words.len() * 2);
+    for s in states {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    write_varint(out, words.len() as u64);
+    append_words_rev(words, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+const AVX2_SHUF_256: [[u8; 32]; 256] = {
+    let mut t = [[0x80u8; 32]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut src = 0u8;
+        let mut lane = 0usize;
+        while lane < 8 {
+            if (mask & (1 << lane)) != 0 {
+                t[mask][lane * 4] = src;
+                t[mask][lane * 4 + 1] = src + 1;
+                src += 2;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+const AVX2_ADVANCE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        t[m] = (m.count_ones() * 2) as u8;
+        m += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_rans16_avx2_loop<const PB: i32>(
+    states: &mut [u32; 16],
+    ptr: &mut *const u8,
+    end: *const u8,
+    tbl: *const u32,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let v_mask = _mm256_set1_epi32((1i32 << PB) - 1);
+    let v_mask12 = _mm256_set1_epi32(0xFFF);
+    let v_zero = _mm256_setzero_si256();
+    let v_sym_shuf = _mm256_setr_epi8(
+        3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+    let mut sa = unsafe { _mm256_loadu_si256(states.as_ptr() as *const __m256i) };
+    let mut sb = unsafe { _mm256_loadu_si256(states.as_ptr().add(8) as *const __m256i) };
+    let mut p = *ptr;
+    let mut o = out_ptr;
+    let o_end16 = unsafe { out_ptr.add(out_len & !15) };
+    let shuf_base = AVX2_SHUF_256.as_ptr();
+    let adv_base = AVX2_ADVANCE.as_ptr();
+
+    macro_rules! load_e8 {
+        ($s:expr) => {{
+            let idx = _mm256_and_si256($s, v_mask);
+            let lo128 = _mm256_castsi256_si128(idx);
+            let hi128 = _mm256_extracti128_si256::<1>(idx);
+            let q0 = _mm_cvtsi128_si64(lo128) as u64;
+            let q1 = _mm_extract_epi64::<1>(lo128) as u64;
+            let q2 = _mm_cvtsi128_si64(hi128) as u64;
+            let q3 = _mm_extract_epi64::<1>(hi128) as u64;
+            let e0 = *tbl.add((q0 & 0xFFFF_FFFF) as usize);
+            let e1 = *tbl.add((q0 >> 32) as usize);
+            let e2 = *tbl.add((q1 & 0xFFFF_FFFF) as usize);
+            let e3 = *tbl.add((q1 >> 32) as usize);
+            let e4 = *tbl.add((q2 & 0xFFFF_FFFF) as usize);
+            let e5 = *tbl.add((q2 >> 32) as usize);
+            let e6 = *tbl.add((q3 & 0xFFFF_FFFF) as usize);
+            let e7 = *tbl.add((q3 >> 32) as usize);
+            _mm256_set_epi64x(
+                ((e6 as u64) | ((e7 as u64) << 32)) as i64,
+                ((e4 as u64) | ((e5 as u64) << 32)) as i64,
+                ((e2 as u64) | ((e3 as u64) << 32)) as i64,
+                ((e0 as u64) | ((e1 as u64) << 32)) as i64,
+            )
+        }};
+    }
+
+    while o < o_end16 && (end as usize) - (p as usize) >= 32 {
+        unsafe {
+            let ea = load_e8!(sa);
+            let eb = load_e8!(sb);
+
+            let pa = _mm256_shuffle_epi8(ea, v_sym_shuf);
+            let b8a = _mm_unpacklo_epi32(_mm256_castsi256_si128(pa), _mm256_extracti128_si256::<1>(pa));
+            let pb = _mm256_shuffle_epi8(eb, v_sym_shuf);
+            let b8b = _mm_unpacklo_epi32(_mm256_castsi256_si128(pb), _mm256_extracti128_si256::<1>(pb));
+            _mm_storeu_si128(o as *mut __m128i, _mm_unpacklo_epi64(b8a, b8b));
+            o = o.add(16);
+
+            let fa = _mm256_and_si256(ea, v_mask12);
+            let ba = _mm256_and_si256(_mm256_srli_epi32::<12>(ea), v_mask12);
+            let nsa = _mm256_add_epi32(_mm256_mullo_epi32(fa, _mm256_srli_epi32::<PB>(sa)), ba);
+
+            let fb = _mm256_and_si256(eb, v_mask12);
+            let bb = _mm256_and_si256(_mm256_srli_epi32::<12>(eb), v_mask12);
+            let nsb = _mm256_add_epi32(_mm256_mullo_epi32(fb, _mm256_srli_epi32::<PB>(sb)), bb);
+
+            let need_a = _mm256_cmpeq_epi32(_mm256_srli_epi32::<16>(nsa), v_zero);
+            let need_b = _mm256_cmpeq_epi32(_mm256_srli_epi32::<16>(nsb), v_zero);
+            let mask_a = _mm256_movemask_ps(_mm256_castsi256_ps(need_a)) as usize;
+            let mask_b = _mm256_movemask_ps(_mm256_castsi256_ps(need_b)) as usize;
+
+            let w256_a = _mm256_broadcastsi128_si256(_mm_loadu_si128(p as *const __m128i));
+            p = p.add(*adv_base.add(mask_a) as usize);
+            let w256_b = _mm256_broadcastsi128_si256(_mm_loadu_si128(p as *const __m128i));
+            p = p.add(*adv_base.add(mask_b) as usize);
+
+            let shuf_a = _mm256_loadu_si256(shuf_base.add(mask_a) as *const __m256i);
+            let shuf_b = _mm256_loadu_si256(shuf_base.add(mask_b) as *const __m256i);
+            let ra = _mm256_or_si256(_mm256_slli_epi32::<16>(nsa), _mm256_shuffle_epi8(w256_a, shuf_a));
+            let rb = _mm256_or_si256(_mm256_slli_epi32::<16>(nsb), _mm256_shuffle_epi8(w256_b, shuf_b));
+            sa = _mm256_blendv_epi8(nsa, ra, need_a);
+            sb = _mm256_blendv_epi8(nsb, rb, need_b);
+        }
+    }
+    unsafe {
+        _mm256_storeu_si256(states.as_mut_ptr() as *mut __m256i, sa);
+        _mm256_storeu_si256(states.as_mut_ptr().add(8) as *mut __m256i, sb);
+    }
+    *ptr = p;
+    unsafe { o.offset_from(out_ptr) as usize }
+}
+
+unsafe fn decode_rans16_scalar_loop<const PB: u32>(
+    states: &mut [u32; 16],
+    ptr: &mut *const u8,
+    end: *const u8,
+    tbl: *const u32,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> usize {
+    let mask = (1u32 << PB) - 1;
+    let mut p = *ptr;
+    let mut i = 0usize;
+    while i + 16 <= out_len && (end as usize) - (p as usize) >= 32 {
+        unsafe {
+            for q in 0..4usize {
+                let base = q * 4;
+                let (mut s0, mut s1, mut s2, mut s3) =
+                    (states[base], states[base + 1], states[base + 2], states[base + 3]);
+                let e0 = *tbl.add((s0 & mask) as usize);
+                let e1 = *tbl.add((s1 & mask) as usize);
+                let e2 = *tbl.add((s2 & mask) as usize);
+                let e3 = *tbl.add((s3 & mask) as usize);
+                let b4 = ((e0 >> 24) & 0xFF)
+                    | (((e1 >> 24) & 0xFF) << 8)
+                    | (((e2 >> 24) & 0xFF) << 16)
+                    | (e3 & 0xFF00_0000);
+                (out_ptr.add(i + base) as *mut u32).write_unaligned(b4.to_le());
+
+                let w64 = (p as *const u64).read_unaligned().to_le();
+                let mut sh = 0u32;
+                for (s, e) in [(&mut s0, e0), (&mut s1, e1), (&mut s2, e2), (&mut s3, e3)] {
+                    let ns = (e & 0xFFF).wrapping_mul(*s >> PB).wrapping_add((e >> 12) & 0xFFF);
+                    let r = (ns < RANS_L) as u32;
+                    let m = 0u32.wrapping_sub(r);
+                    *s = (ns & !m) | (((ns << 16) | ((w64 >> sh) as u32 & 0xFFFF)) & m);
+                    sh += r << 4;
+                }
+                p = p.add(((sh >> 4) as usize) << 1);
+                states[base] = s0;
+                states[base + 1] = s1;
+                states[base + 2] = s2;
+                states[base + 3] = s3;
+            }
+        }
+        i += 16;
+    }
+    *ptr = p;
+    i
+}
+
+/// Shared 16-state rANS decoder (`PB = 10` or `PB = 11`) writing into `dst`.
+#[inline(always)]
+pub(crate) fn rans16_decode_into<const PB: i32>(
+    r: &mut &[u8],
+    tbl: &[u32],
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let e = || "corrupt rans16 stream".to_string();
+    let out_len = dst.len();
+    if r.len() < 64 {
+        return Err(e());
+    }
+    let mut states = [0u32; 16];
+    for j in 0..16 {
+        let o = j * 4;
+        states[j] = u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
+    }
+    *r = &r[64..];
+    let n_words = read_varint(r).map_err(|_| e())? as usize;
+    let byte_len = n_words.checked_mul(2).ok_or_else(e)?;
+    if r.len() < byte_len {
+        return Err(e());
+    }
+    let wbuf = &r[..byte_len];
+    *r = &r[byte_len..];
+
+    let out_ptr = dst.as_mut_ptr();
+    let mut ptr = wbuf.as_ptr();
+    let end = unsafe { ptr.add(byte_len) };
+    let tbl_ptr = tbl.as_ptr();
+    let pb_u = PB as u32;
+    let mask = (1u32 << pb_u) - 1;
+
+    let mut i = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { decode_rans16_avx2_loop::<PB>(&mut states, &mut ptr, end, tbl_ptr, out_ptr, out_len) }
+            } else if PB == 10 {
+                unsafe { decode_rans16_scalar_loop::<10>(&mut states, &mut ptr, end, tbl_ptr, out_ptr, out_len) }
+            } else {
+                unsafe { decode_rans16_scalar_loop::<11>(&mut states, &mut ptr, end, tbl_ptr, out_ptr, out_len) }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            if PB == 10 {
+                unsafe { decode_rans16_scalar_loop::<10>(&mut states, &mut ptr, end, tbl_ptr, out_ptr, out_len) }
+            } else {
+                unsafe { decode_rans16_scalar_loop::<11>(&mut states, &mut ptr, end, tbl_ptr, out_ptr, out_len) }
+            }
+        }
+    };
+
+    let mut bad = false;
+    while i < out_len {
+        let ent = tbl[(states[0] & mask) as usize];
+        let f = ent & 0xFFF;
+        unsafe {
+            *out_ptr.add(i) = (ent >> 24) as u8;
+        }
+        let mut ns = f.wrapping_mul(states[0] >> pb_u).wrapping_add((ent >> 12) & 0xFFF);
+        if ns < RANS_L {
+            if (end as usize) - (ptr as usize) >= 2 {
+                ns = (ns << 16) | unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+                ptr = unsafe { ptr.add(2) };
+            } else {
+                bad = true;
+            }
+        }
+        states.rotate_left(1);
+        states[15] = ns;
+        i += 1;
+    }
+    if bad || ptr != end || states != [RANS_L; 16] {
+        return Err(e());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- deterministic KL clustering
@@ -1783,29 +2146,7 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
     out.reserve(stream_bytes);
     out.extend_from_slice(&s0.to_le_bytes());
     out.extend_from_slice(&s1.to_le_bytes());
-    let base = out.len();
-    unsafe {
-        let mut dst = out.as_mut_ptr().add(base);
-        let mut src = words.as_ptr().add(n_words);
-        let mut rem = n_words;
-        #[cfg(target_endian = "little")]
-        while rem >= 4 {
-            src = src.sub(4);
-            let w = (src as *const u64).read_unaligned();
-            let r = w.rotate_left(32);
-            let rev = ((r & 0x0000_FFFF_0000_FFFF) << 16) | ((r >> 16) & 0x0000_FFFF_0000_FFFF);
-            (dst as *mut u64).write_unaligned(rev);
-            dst = dst.add(8);
-            rem -= 4;
-        }
-        while rem > 0 {
-            src = src.sub(1);
-            (dst as *mut u16).write_unaligned((*src).to_le());
-            dst = dst.add(2);
-            rem -= 1;
-        }
-        out.set_len(base + n_words * 2);
-    }
+    append_words_rev(&words, out);
 }
 
 /// 100% branchless, division-free single 11-bit rANS step (`x + cum + q * (SCALE - freq)`).
@@ -2706,25 +3047,83 @@ mod tests {
     #[test]
     fn rcp_division_exact() {
         for freq in 1..=SCALE as u16 {
-            let e = EncSym::from_freq(freq, 0);
+            let e = EncSym::from_freq_pb::<11>(freq, 0);
             let f = freq as u32;
             let max_x = e.max_x;
-            // Test boundary values and strided samples across [0, f << 21) (and full u32 for SCALE)
             for &x in &[0u32, 1, f - 1, f, f + 1, max_x.saturating_sub(f), max_x - 1, max_x] {
                 let q = ((((x as u64) << 1) as u128).wrapping_mul(e.rcp as u128) >> 64) as u32;
-                assert_eq!(q, x / f, "freq={freq} x={x}");
+                assert_eq!(q, x / f, "pb=11 freq={freq} x={x}");
             }
             let step = (max_x / 97).max(1);
             let mut x = 0u32;
             while x <= max_x {
                 let q = ((((x as u64) << 1) as u128).wrapping_mul(e.rcp as u128) >> 64) as u32;
-                assert_eq!(q, x / f, "freq={freq} x={x}");
+                assert_eq!(q, x / f, "pb=11 freq={freq} x={x}");
                 match x.checked_add(step) {
                     Some(nx) => x = nx,
                     None => break,
                 }
             }
+            if freq <= 1024 {
+                let e10 = EncSym::from_freq_pb::<10>(freq, 0);
+                for &x in &[0u32, 1, f - 1, f, f + 1, RANS_L, e10.max_x.saturating_sub(1), e10.max_x] {
+                    let q = ((((x as u64) << 1) as u128).wrapping_mul(e10.rcp as u128) >> 64) as u32;
+                    assert_eq!(q, x / f, "pb=10 freq={freq} x={x}");
+                }
+            }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn rans16_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut x = 123456789u64;
+        let data: Vec<u8> = (0..10_000)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((x >> 58) as u8) & 31
+            })
+            .collect();
+        let mut cnts = [0u32; 256];
+        for &b in &data {
+            cnts[b as usize] += 1;
+        }
+        fn check_pb<const PB_I: i32, const PB_U: u32>(data: &[u8], cnts: &[u32; 256]) {
+            let norm = normalize_pb::<PB_U>(cnts);
+            let mut enc = [EncSym::default(); 256];
+            build_enc_table_pb::<PB_U>(&norm, &mut enc);
+            let mut tbl = vec![0u32; 1usize << PB_U];
+            build_dec_table_pb::<PB_U>(&norm, &mut tbl);
+            let mut words = Vec::new();
+            let mut stream = Vec::new();
+            let mut lens: Vec<usize> = (0..=64).collect();
+            lens.push(data.len());
+            for &len in &lens {
+                stream.clear();
+                rans16_encode_o0(&data[..len], &enc, &mut words, &mut stream);
+                let mut r = &stream[..];
+                let mut st_a = [0u32; 16];
+                for j in 0..16 {
+                    st_a[j] = u32::from_le_bytes([r[j * 4], r[j * 4 + 1], r[j * 4 + 2], r[j * 4 + 3]]);
+                }
+                r = &r[64..];
+                let nw = read_varint(&mut r).unwrap() as usize;
+                let wbuf = &r[..nw * 2];
+                let mut st_s = st_a;
+                let (mut pa, mut ps) = (wbuf.as_ptr(), wbuf.as_ptr());
+                let end = unsafe { wbuf.as_ptr().add(wbuf.len()) };
+                let (mut out_a, mut out_s) = (vec![0u8; len], vec![0u8; len]);
+                let na = unsafe { decode_rans16_avx2_loop::<PB_I>(&mut st_a, &mut pa, end, tbl.as_ptr(), out_a.as_mut_ptr(), len) };
+                let ns = unsafe { decode_rans16_scalar_loop::<PB_U>(&mut st_s, &mut ps, end, tbl.as_ptr(), out_s.as_mut_ptr(), len) };
+                assert_eq!((na, st_a, pa, &out_a[..na]), (ns, st_s, ps, &out_s[..ns]));
+                assert_eq!(&out_a[..na], &data[..na]);
+            }
+        }
+        check_pb::<10, 10>(&data, &cnts);
+        check_pb::<11, 11>(&data, &cnts);
     }
 
     #[test]

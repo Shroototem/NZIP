@@ -42,7 +42,732 @@ use std::sync::{Arc, Mutex};
 
 use crate::pool::Buf;
 
-pub mod pick;
+pub mod pick {
+    //! Listing an archived folder, and unpacking only some of its files and folders. The block
+    //! headers say where the manifests are, so a listing reads those alone; the manifests say
+    //! which stream bytes a file is made of, so only the blocks holding them are decoded (and
+    //! those they refer back to).
+
+    use super::*;
+    use crate::container::{At, Blk, Header};
+
+    /// An entry of the folder.
+    struct Item {
+        rel: String,
+        kind: u8,
+        mode: u32,
+        size: u64,
+        /// the earlier entry a duplicate (kind 2) repeats
+        dup: usize,
+        /// a file's pieces: (manifest, offset of their count in it, stream offset of their
+        /// first literal); without pieces (kind 0) only the last counts
+        parts: Vec<(usize, usize, u64)>,
+        map: Option<Arc<crate::unity::Map>>,
+    }
+
+    impl Item {
+        /// Length of what its pieces make up (a bundle: its stream bytes).
+        fn content(&self) -> u64 {
+            self.map.as_ref().map_or(self.size, |m| m.xs)
+        }
+    }
+
+    /// What an archive holds and where.
+    pub struct Index {
+        items: Vec<Item>,
+        blocks: Vec<Blk>,
+        manifests: Vec<Vec<u8>>,
+    }
+
+    fn bad(m: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, m.to_string())
+    }
+
+    /// Reads a count and that many pieces: `f(length, copied from (entries back, offset))`.
+    fn each_piece(r: &mut io::Cursor<&[u8]>, mut f: impl FnMut(u64, Option<(usize, u64)>) -> io::Result<()>) -> io::Result<()> {
+        for _ in 0..read_varint(r)? {
+            let v = read_varint(r)?;
+            let from = if v & 1 == 0 { None } else { Some((read_varint(r)? as usize, read_varint(r)?)) };
+            f(v >> 1, from)?;
+        }
+        Ok(())
+    }
+
+    impl Index {
+        /// Reads the index of the folder archive `input`, whose first block is at `at`.
+        pub fn read(input: &dyn At, mut at: u64, h: &Header) -> io::Result<Index> {
+            let mut ix = Index { items: Vec::new(), blocks: Vec::new(), manifests: Vec::new() };
+            // stream bytes of the blocks and of the entries so far, and whether the last file's
+            // pieces go on in the next manifest
+            let (mut sp, mut pos, mut more) = (0, 0, None);
+            while let Some(b) = crate::container::next_block(input, &mut at, &mut sp, h)? {
+                if b.side() {
+                    let m = b.read_side(input)?;
+                    ix.manifest(&m, &mut pos, &mut more)?;
+                    ix.manifests.push(m);
+                } else {
+                    ix.blocks.push(b);
+                }
+            }
+            // (an empty folder has no manifest)
+            if more.is_some() || pos != sp || sp != h.total {
+                return Err(bad("the archive's file list does not match its data"));
+            }
+            Ok(ix)
+        }
+
+        /// Adds the entries of manifest `m`. `pos`: the stream offset of its first byte; `more`:
+        /// the bytes the last file has so far, if it goes on.
+        fn manifest(&mut self, m: &[u8], pos: &mut u64, more: &mut Option<u64>) -> io::Result<()> {
+            let mut r = io::Cursor::new(m);
+            let n = read_varint(&mut r)?;
+            for j in 0..n {
+                let mut k = [0u8];
+                r.read_exact(&mut k)?;
+                let kind = k[0] & !MODE;
+                if more.is_some() != (kind == 4) || (kind == 4 && (j > 0 || k[0] != 4)) {
+                    return Err(bad("a file's pieces do not go on where they should"));
+                }
+                if kind != 4 {
+                    let mut name = vec![0u8; (read_varint(&mut r)? as usize).min(m.len())];
+                    r.read_exact(&mut name)?;
+                    let rel = String::from_utf8(name).map_err(|_| bad("bad path"))?;
+                    safe_join(Path::new(""), &rel)?;
+                    let mode = if k[0] & MODE != 0 { read_varint(&mut r)? } else { usual_mode(kind == 1) as u64 };
+                    if mode > 0o7777 {
+                        return Err(bad("bad permissions in archive"));
+                    }
+                    self.items.push(Item { rel, kind, mode: mode as u32, size: 0, dup: 0, parts: Vec::new(), map: None });
+                }
+                let e = self.items.len() - 1;
+                match kind {
+                    1 => continue,
+                    2 => {
+                        let d = read_varint(&mut r)? as usize;
+                        let s = self.items[..e].get(d).filter(|s| matches!(s.kind, 0 | 3 | 5)).ok_or_else(|| bad("bad copy source"))?;
+                        (self.items[e].size, self.items[e].dup) = (s.size, d);
+                        continue;
+                    }
+                    0 | 3 | 5 => self.items[e].size = read_varint(&mut r)?,
+                    4 => {}
+                    _ => return Err(bad("bad entry kind")),
+                }
+                if kind == 5 {
+                    let xs = read_varint(&mut r)?;
+                    if xs > crate::unity::MAX_UNPACKED as u64 {
+                        return Err(bad("bad bundle in archive"));
+                    }
+                    self.items[e].map = Some(Arc::new(crate::unity::Map::get(&mut r, xs, self.items[e].size)?));
+                }
+                self.items[e].parts.push((self.manifests.len(), r.position() as usize, *pos));
+                let size = self.items[e].content();
+                let mut have = more.take().unwrap_or(0);
+                let mut add = |l: u64, from: Option<_>| {
+                    have = have.checked_add(l).filter(|&n| n <= size).ok_or_else(|| bad("pieces do not add up to the file size"))?;
+                    if from.is_none() {
+                        *pos = pos.checked_add(l).ok_or_else(|| bad("bad piece"))?;
+                    }
+                    Ok(())
+                };
+                if kind == 0 {
+                    add(size, None)?;
+                } else {
+                    each_piece(&mut r, add)?;
+                }
+                // only a file too big for one round goes on in the next one (it ends the round)
+                if have < size {
+                    if kind == 5 || j + 1 != n {
+                        return Err(bad("pieces do not add up to the file size"));
+                    }
+                    *more = Some(have);
+                }
+            }
+            Ok(())
+        }
+
+        /// The entries that `picks` (paths in the archive; none: everything) name or hold.
+        fn chosen(&self, picks: &[String]) -> io::Result<Vec<usize>> {
+            // (the whole folder is there even if it is empty)
+            let mut hit: Vec<bool> = picks.iter().map(|p| p.is_empty()).collect();
+            let v = (0..self.items.len())
+                .filter(|&i| {
+                    let rel = &self.items[i].rel;
+                    let mut any = picks.is_empty();
+                    for (p, hit) in picks.iter().zip(&mut hit) {
+                        if p.is_empty() || rel.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')) {
+                            (any, *hit) = (true, true);
+                        }
+                    }
+                    any
+                })
+                .collect();
+            match hit.iter().position(|h| !h) {
+                Some(k) => Err(io::Error::new(io::ErrorKind::NotFound, format!("not in the archive: {} (nzip l lists what is)", picks[k]))),
+                None => Ok(v),
+            }
+        }
+
+        /// `v`'s entries sorted by path, with \0 for /: what a folder holds comes right after it
+        /// (the type `scan` sorts, too).
+        fn sorted(&self, v: impl Iterator<Item = usize>) -> Vec<((bool, bool, String, String, String), usize)> {
+            let mut v: Vec<_> = v.map(|i| ((false, false, self.items[i].rel.replace('/', "\0"), String::new(), String::new()), i)).collect();
+            v.sort_unstable();
+            v
+        }
+
+        /// All entries in that order: path with \0 for /, whether it is a folder, size.
+        pub fn entries(self) -> Vec<(String, bool, u64)> {
+            self.sorted(0..self.items.len()).into_iter().map(|(k, i)| (k.2, self.items[i].kind == 1, self.items[i].size)).collect()
+        }
+
+        /// Writes the chosen entries, one per line, sorted by path; returns the numbers of files
+        /// and folders and the files' bytes.
+        pub fn list(&self, picks: &[String], out: &mut dyn Write) -> io::Result<(usize, usize, u64)> {
+            let v = self.sorted(self.chosen(picks)?.into_iter());
+            let (mut dirs, mut bytes) = (0, 0u64);
+            for (_, i) in &v {
+                let e = &self.items[*i];
+                // a name must not send control codes to the terminal
+                let name = if e.rel.chars().any(char::is_control) { e.rel.replace(char::is_control, "?") } else { e.rel.clone() };
+                if e.kind == 1 {
+                    dirs += 1;
+                    writeln!(out, "{:>15}  {name}/", "-")?;
+                } else {
+                    bytes = bytes.saturating_add(e.size);
+                    writeln!(out, "{:>15}  {name}", e.size)?;
+                }
+            }
+            Ok((v.len() - dirs, dirs, bytes))
+        }
+    }
+
+    /// A path in the archive as the user may write it: `./docs/` is `docs`.
+    pub fn clean(p: &str) -> String {
+        let p = if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
+        p.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
+    }
+
+    /// Stream bytes [at, at + len) go to offset `off` of file `file`: (at << 64 | off,
+    /// file << 32 | len), so that `sys::sort_keyed` sorts them by `at`.
+    type Seg = (u128, u64);
+
+    /// Bytes of a file in one `Seg`, at most.
+    const SEG: u64 = 1 << 30;
+
+    fn seg(at: u64, off: u64, file: usize, len: u64) -> Seg {
+        ((at as u128) << 64 | off as u128, (file as u64) << 32 | len)
+    }
+
+    /// (at, off, file, len)
+    fn parts(s: Seg) -> (u64, u64, usize, u64) {
+        ((s.0 >> 64) as u64, s.0 as u64, (s.1 >> 32) as usize, s.1 & u32::MAX as u64)
+    }
+
+    /// A piece of an entry: `len` bytes from its offset `c` on are bytes `at` on of entry `src`
+    /// (None: of the stream).
+    struct Piece {
+        c: u64,
+        len: u64,
+        src: Option<usize>,
+        at: u64,
+    }
+
+    /// More pieces than any real archive has: a damaged one must not fill the memory.
+    const MAX_SEGS: usize = 1 << 28;
+
+    /// Finds the stream bytes entries are made of, through all copies.
+    struct Tracer<'a> {
+        ix: &'a Index,
+        /// of each entry, once read
+        pieces: Vec<Option<Vec<Piece>>>,
+        segs: Vec<Seg>,
+    }
+
+    impl Tracer<'_> {
+        /// The pieces of entry `e`, in order.
+        fn read(ix: &Index, e: usize) -> io::Result<Vec<Piece>> {
+            let (mut v, mut c) = (Vec::new(), 0);
+            for &(m, o, mut sp) in &ix.items[e].parts {
+                if ix.items[e].kind == 0 {
+                    v.push(Piece { c, len: ix.items[e].size, src: None, at: sp });
+                    break;
+                }
+                let mut r = io::Cursor::new(&ix.manifests[m][..]);
+                r.set_position(o as u64);
+                each_piece(&mut r, |len, from| {
+                    let p = match from {
+                        None => {
+                            sp += len;
+                            Piece { c, len, src: None, at: sp - len }
+                        }
+                        Some((back, at)) => {
+                            // from an earlier entry, or earlier bytes of this one: tracing ends
+                            let s = e.checked_sub(back).ok_or_else(|| bad("bad copy source"))?;
+                            let have = if back == 0 { c } else { ix.items[s].content() };
+                            if !matches!(ix.items[s].kind, 0 | 3 | 5) || at.checked_add(len).is_none_or(|x| x > have) {
+                                return Err(bad("bad copy source"));
+                            }
+                            Piece { c, len, src: Some(s), at }
+                        }
+                    };
+                    c += len;
+                    if len > 0 {
+                        v.push(p);
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(v)
+        }
+
+        /// Adds what entry `e` is made of, as file `file`.
+        fn file(&mut self, e: usize, file: usize) -> io::Result<()> {
+            let mut todo = vec![(e, 0, self.ix.items[e].content(), 0)];
+            while let Some((e, mut from, len, mut off)) = todo.pop() {
+                if self.pieces[e].is_none() {
+                    self.pieces[e] = Some(Self::read(self.ix, e)?);
+                }
+                let v = self.pieces[e].as_ref().unwrap();
+                let end = from + len;
+                for p in &v[v.partition_point(|p| p.c + p.len <= from)..] {
+                    if from >= end {
+                        break;
+                    }
+                    let k = (p.c + p.len).min(end) - from;
+                    let at = p.at + (from - p.c);
+                    match p.src {
+                        Some(s) => todo.push((s, at, k, off)),
+                        None => (0..k).step_by(SEG as usize).for_each(|i| self.segs.push(seg(at + i, off + i, file, (k - i).min(SEG)))),
+                    }
+                    from += k;
+                    off += k;
+                }
+                if todo.len() + self.segs.len() > MAX_SEGS {
+                    return Err(bad("too many pieces"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A file being written.
+    struct Out {
+        path: PathBuf,
+        mode: Option<u32>,
+        /// open from its first write to its last (`left` bytes to go), or until too many are
+        t: Option<Arc<Target>>,
+        left: u64,
+    }
+
+    /// Most files kept open while more of their bytes are to come.
+    const MAX_OPEN: usize = 512;
+
+    /// Takes the chosen blocks and writes the pieces of files in them.
+    struct Picker {
+        /// sorted; those from `next` on start in later blocks
+        segs: Vec<Seg>,
+        next: usize,
+        /// the rest of pieces that go on past the last block
+        over: Vec<Seg>,
+        /// stream offsets of the blocks to come
+        starts: std::vec::IntoIter<u64>,
+        files: Vec<Out>,
+        open: VecDeque<usize>,
+        w: Writers,
+        cap: u64,
+    }
+
+    impl Picker {
+        /// Queues a write of `list` (empty: only create it) at `off` of file `i`.
+        fn write(&mut self, i: usize, off: u64, list: Vec<WPiece>) -> io::Result<()> {
+            let f = &mut self.files[i];
+            let t = f.t.get_or_insert_with(|| {
+                self.open.push_back(i);
+                Target::part(f.path.clone(), f.mode)
+            });
+            let t = t.clone();
+            f.left = f.left.checked_sub(list.iter().map(|p| p.len() as u64).sum()).ok_or_else(|| bad("pieces do not add up to the file size"))?;
+            if f.left == 0 {
+                f.t = None;
+            }
+            if self.open.len() > MAX_OPEN {
+                self.open.retain(|&i| self.files[i].t.is_some());
+                if self.open.len() > MAX_OPEN {
+                    // (writes queued for it keep it open until they are done)
+                    self.files[self.open.pop_front().unwrap()].t = None;
+                }
+            }
+            self.w.send(self.w.pick(), Job { t, pending: Default::default(), off, list })
+        }
+    }
+
+    impl crate::container::Sink for Picker {
+        fn holds(&self) -> u64 {
+            self.cap + crate::container::BLOCK_SIZE as u64
+        }
+
+        fn block(&mut self, d: Arc<Buf>) -> io::Result<()> {
+            self.w.check()?;
+            let at = self.starts.next().ok_or_else(|| bad("more blocks than chosen"))?;
+            let end = at + d.len() as u64;
+            let mut v = std::mem::take(&mut self.over);
+            let new = self.segs[self.next..].partition_point(|&s| parts(s).0 < end);
+            v.extend_from_slice(&self.segs[self.next..self.next + new]);
+            self.next += new;
+            for s in &mut v {
+                let (from, off, file, len) = parts(*s);
+                let k = len.min(end - from);
+                if k < len {
+                    self.over.push(seg(end, off + k, file, len - k));
+                }
+                // now by file and offset there; with the offset in the block
+                *s = ((file as u128) << 64 | off as u128, (from - at) << 32 | k);
+            }
+            crate::sys::sort_keyed(&mut v);
+            // bytes side by side in a file go in one write
+            for g in v.chunk_by(|a, b| a.0 + (a.1 & u32::MAX as u64) as u128 == b.0) {
+                let mut list = Vec::with_capacity(g.len());
+                for &(_, s) in g {
+                    WPiece::push(&mut list, WPiece::Mem(d.clone(), (s >> 32) as usize, s as u32 as usize));
+                }
+                self.write((g[0].0 >> 64) as usize, g[0].0 as u64, list)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Write for Picker {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An unpacked bundle: its stream bytes are gathered in a temporary file, then packed again
+    /// into its place.
+    struct Bundle {
+        raw: crate::outfile::OutFile,
+        path: PathBuf,
+        mode: Option<u32>,
+        map: Arc<crate::unity::Map>,
+    }
+
+    impl Bundle {
+        fn pack(&self, w: &Writers) -> io::Result<()> {
+            let src = Arc::new(Src { path: self.raw.temp_path().to_path_buf(), pending: Default::default() });
+            let (t, pending) = (Target::new(self.path.clone(), false, self.mode), Arc::new(Pend::default()));
+            let (mut rb, mut x, mut off) = (Rebuild::new(self.map.clone()), 0, 0);
+            while x < self.map.xs {
+                let k = (self.map.xs - x).min(CHUNK as u64);
+                let mut list = Vec::new();
+                rb.feed(WPiece::File(src.clone(), x, k as usize), &mut list)?;
+                x += k;
+                let len: u64 = list.iter().map(|p| p.len() as u64).sum();
+                w.send(w.pick(), Job { t: t.clone(), pending: pending.clone(), off, list })?;
+                off += len;
+            }
+            if rb.done() { Ok(()) } else { Err(bad("bad bundle in archive")) }
+        }
+    }
+
+    /// Unpacks `picks` from the folder archive `input` (named `archive`) to `out`: one file or
+    /// folder becomes `out` itself (default: its own name, beside the archive); several go into
+    /// the folder `out` (default: named like the archive) at their paths in the archive, or
+    /// below the folder `base` of it that holds them all (empty: none); with `into`, `out` is a
+    /// folder of the user's that they are added to. Returns
+    /// where they are and the bytes written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract(input: &dyn At, archive: &Path, h: &Header, ix: &Index, picks: &[String], base: &str, into: bool, out: Option<PathBuf>, force: bool, threads: usize, bar: bool) -> io::Result<(PathBuf, u64)> {
+        let mut v = ix.chosen(picks)?;
+        let find = |p: &str| ix.items.iter().position(|e| e.rel == p);
+        let one = match picks {
+            [p] => find(p),
+            _ => find(base),
+        };
+        let out = out.unwrap_or_else(|| match one {
+            Some(i) => archive.with_file_name(ix.items[i].rel.rsplit('/').next().unwrap_or_default()),
+            None => crate::outfile::unpack_name(archive),
+        });
+        crate::outfile::not_same(archive, &out)?;
+        // the path under `out`: from the one folder's own on, else the whole
+        let cut = one.map_or(0, |i| ix.items[i].rel.len() + 1);
+        let own = one.map_or(h.mode, |i| h.mode.map(|_| ix.items[i].mode));
+        let single = one.is_some_and(|i| ix.items[i].kind != 1);
+        // the folders above picks get their permissions too
+        if one.is_none() {
+            v.extend((0..ix.items.len()).filter(|&i| ix.items[i].kind == 1 && picks.iter().any(|p| p.strip_prefix(ix.items[i].rel.as_str()).is_some_and(|r| r.starts_with('/')))));
+            v.sort_unstable();
+            v.dedup();
+        }
+
+        enum Guard {
+            File(crate::outfile::OutFile),
+            Dir(crate::outfile::OutDir),
+        }
+        let guard = if single {
+            Guard::File(crate::outfile::OutFile::create_as(&out, force, h.mode.map(|_| 0o600))?.0)
+        } else {
+            Guard::Dir(crate::outfile::OutDir::create(&out, force, into)?)
+        };
+        let root = match &guard {
+            Guard::File(g) => g.temp_path().to_path_buf(),
+            Guard::Dir(g) => g.temp_path().to_path_buf(),
+        };
+        crate::disk::watch(&root);
+        if !single && h.mode.is_some() {
+            // nobody else sees the files before their permissions are set
+            crate::sys::set_mode(&root, 0o700);
+        }
+
+        let cap = (crate::sys::mem_budget() / 16).clamp(16 << 20, 256 << 20);
+        let mut t = Tracer { ix, pieces: (0..ix.items.len()).map(|_| None).collect(), segs: Vec::new() };
+        let mut k = Picker { segs: Vec::new(), next: 0, over: Vec::new(), starts: Vec::new().into_iter(), files: Vec::new(), open: VecDeque::new(), w: Writers::new(writer_threads(threads), cap, threads), cap };
+        let (mut late, mut bundles, mut empty, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+        for i in v {
+            let e = &ix.items[i];
+            let rel = e.rel.get(cut..).unwrap_or("");
+            out_path(&root, &e.rel)?; // (only to check it)
+            if e.kind == 1 {
+                if !rel.is_empty() {
+                    if h.mode.is_some() {
+                        late.push((PathBuf::from(rel), e.mode));
+                    }
+                    k.w.send(k.w.pick(), Job { t: Target::new(root.join(rel), true, None), pending: Default::default(), off: 0, list: Vec::new() })?;
+                }
+                continue;
+            }
+            let path = if single { root.clone() } else { root.join(rel) };
+            // it may be closed and opened again for writing before it is complete
+            let open_mode = e.mode | 0o600;
+            if h.mode.is_some() && !single && (open_mode != e.mode || crate::sys::late_mode(e.mode)) {
+                late.push((PathBuf::from(rel), e.mode));
+            }
+            let src = if e.kind == 2 { e.dup } else { i };
+            let n = k.files.len();
+            t.file(src, n)?;
+            let mode = h.mode.map(|_| open_mode);
+            let mut to = path.clone();
+            if let Some(m) = &ix.items[src].map {
+                fs::create_dir_all(path.parent().unwrap_or(&root))?;
+                let raw = crate::outfile::OutFile::create_as(&path, true, mode)?.0;
+                to = raw.temp_path().to_path_buf();
+                bundles.push(Bundle { raw, path, mode, map: m.clone() });
+            }
+            let left = ix.items[src].content();
+            k.files.push(Out { path: to, mode, t: None, left });
+            if left == 0 {
+                empty.push(n);
+            }
+            bytes = bytes.saturating_add(e.size);
+        }
+        let mut segs = t.segs;
+        crate::sys::sort_keyed(&mut segs);
+        let blocks = needed(input, h, &ix.blocks, &segs)?;
+        k.segs = segs;
+        k.starts = blocks.iter().map(|b| b.p).collect::<Vec<_>>().into_iter();
+        for n in empty {
+            k.write(n, 0, Vec::new())?;
+        }
+
+        let (raw, packed) = blocks.iter().fold((0, 0), |a, b| (a.0 + b.raw_len as u64, a.1 + b.comp_len as u64));
+        let bar = crate::progress::start("extracting", raw, crate::progress::Job::Unpack(packed), bar);
+        crate::container::decompress_blocks(input, Some(&blocks), 0, h, &mut k, threads)?;
+        k.w.stop();
+        k.w.check()?;
+        if k.files.iter().any(|f| f.left > 0) {
+            return Err(bad("archive ended before all files were written"));
+        }
+        drop(k);
+        if !bundles.is_empty() {
+            let mut w = Writers::new(writer_threads(threads), cap, threads);
+            bundles.iter().try_for_each(|b| b.pack(&w))?;
+            w.stop();
+            w.check()?;
+            drop(bundles);
+        }
+        drop(bar);
+        match guard {
+            Guard::File(g) => g.commit(false)?,
+            Guard::Dir(g) => g.commit()?,
+        }
+        set_modes(&out, late, own.filter(|_| !into));
+        Ok((out, bytes))
+    }
+
+    /// The blocks that hold any of `segs` (sorted), and those they refer back to, in order.
+    fn needed(input: &dyn At, h: &Header, blocks: &[Blk], segs: &[Seg]) -> io::Result<Vec<Blk>> {
+        let (mut j, mut reach) = (0, 0);
+        let mut need: Vec<bool> = blocks
+            .iter()
+            .map(|b| {
+                while let Some((at, _, _, len)) = segs.get(j).map(|&s| parts(s)).filter(|s| s.0 < b.p + b.raw_len as u64) {
+                    reach = reach.max(at + len);
+                    j += 1;
+                }
+                reach > b.p
+            })
+            .collect();
+        // references only go back
+        for i in (0..blocks.len()).rev() {
+            if need[i]
+                && let Some((s, e)) = blocks[i].refers_to(input, h)?
+            {
+                let first = blocks.partition_point(|b| b.p + b.raw_len as u64 <= s);
+                need[first..i].iter_mut().zip(&blocks[first..i]).take_while(|(_, b)| b.p < e).for_each(|(n, _)| *n = true);
+            }
+        }
+        Ok(blocks.iter().zip(need).filter(|x| x.1).map(|x| *x.0).collect())
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// A Unity bundle of `parts` in 100 kB blocks, LZ4 or stored, and a tail.
+        fn bundle(data: &[u8]) -> Vec<u8> {
+            let (mut info, mut body) = (vec![0u8; 16], Vec::new());
+            info.extend((data.chunks(100_000).count() as u32).to_be_bytes());
+            for (i, c) in data.chunks(100_000).enumerate() {
+                let mut z = Vec::new();
+                if i % 5 == 3 { z.extend(c) } else { crate::unity::lz4_encode(c, &mut z) }
+                info.extend((c.len() as u32).to_be_bytes());
+                info.extend((z.len() as u32).to_be_bytes());
+                info.extend((if i % 5 == 3 { 0u16 } else { 2 }).to_be_bytes());
+                body.extend(z);
+            }
+            let mut f = b"UnityFS\0\0\0\0\x065.x\x002019\0".to_vec();
+            f.extend([0; 8]);
+            f.extend((info.len() as u32).to_be_bytes());
+            f.extend((info.len() as u32).to_be_bytes());
+            f.extend([0; 4]);
+            f.extend(info);
+            f.extend(body);
+            f.extend(b"the tail");
+            f
+        }
+
+        /// Every file comes out alone, in its folder and among others just as it went in,
+        /// however it is stored; and the list names them all.
+        #[test]
+        fn picks_match_the_files() {
+            let root = std::env::temp_dir().join(format!("nzip-picks-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("in");
+            fs::create_dir_all(src.join("sub/deep/none")).unwrap();
+            let mut x = 88172645463325252u64;
+            let mut rnd = |n: usize| -> Vec<u8> {
+                (0..n)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x as u8
+                    })
+                    .collect()
+            };
+            let base = rnd(9 << 20);
+            let near: Vec<u8> = [&base[5 << 20..], b"new", &base[..6 << 20]].concat();
+            // of runs and noise, so that its blocks pack
+            let asset: Vec<u8> = rnd(40_000).iter().flat_map(|&b| vec![b; b as usize % 60]).collect();
+            let more: Vec<u8> = [&asset[300_000..], &rnd(5000)[..], &asset[..700_000]].concat();
+            // far enough from `base` for reference blocks, and its records broken up
+            let far: Vec<u8> = base.chunks(200).enumerate().flat_map(|(i, c)| [&(i as u32).to_le_bytes(), c].concat()).collect();
+            let files: Vec<(&str, Vec<u8>, u32)> = vec![
+                ("a.txt", b"plain".to_vec(), 0o644),
+                ("a.txt.more", b"not a.txt".to_vec(), 0o600),
+                ("empty", Vec::new(), 0o711),
+                ("sub/b.bin", base.clone(), 0o444),
+                ("sub/c.bin", base, 0o4755),
+                ("sub/d.bin", near, 0o640),
+                ("sub/fill.dd", rnd(20 << 20), 0o644),
+                ("sub/far.ee", far, 0o644),
+                ("sub/deep/a.bundle", bundle(&asset), 0o644),
+                ("sub/deep/b.bundle", bundle(&asset), 0o400),
+                ("sub/deep/c.bundle", bundle(&more), 0o644),
+                ("sub/deep/raw", more, 0o604),
+                ("sub/big.zz", (0..300u32 << 18).flat_map(|i| (i >> 9).to_le_bytes()).collect(), 0o606),
+            ];
+            let chmod = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+            for (n, d, m) in &files {
+                fs::write(src.join(n), d).unwrap();
+                chmod(&src.join(n), *m);
+            }
+            chmod(&src.join("sub/deep"), 0o750);
+            let plan = Plan::default();
+            let mut z = Vec::new();
+            let o = crate::container::Options { threads: 4, verbose: false };
+            std::thread::scope(|sc| {
+                sc.spawn(|| plan_folder(scan(&src, &[]).unwrap().0, 4, &plan));
+                crate::container::compress(&plan, crate::container::FLAG_DIR, Some(0o755), io::Cursor::new(&mut z), &o).unwrap();
+            });
+            let (h, at) = crate::container::open(&z).unwrap();
+            let ix = Index::read(&z, at, &h).unwrap();
+            for k in [0, 2, 3, 5] {
+                assert!(ix.items.iter().any(|e| e.kind == k), "no entry of kind {k}");
+            }
+            assert!(ix.items.iter().any(|e| e.parts.len() > 1), "no file in several rounds");
+            assert!(ix.blocks.iter().any(|b| b.refers_to(&z, &h).unwrap().is_some()), "no reference block");
+
+            let mut text = Vec::new();
+            let sum = ix.list(&[], &mut text).unwrap();
+            assert_eq!(sum, (files.len(), 3, files.iter().map(|f| f.1.len() as u64).sum()));
+            let text = String::from_utf8(text).unwrap();
+            assert!(files.iter().all(|f| text.lines().any(|l| l.trim_start() == format!("{}  {}", f.1.len(), f.0))));
+
+            let archive = root.join("in.nz");
+            let get = |picks: &[&str], out: Option<&str>, threads| {
+                let picks: Vec<String> = picks.iter().map(|p| clean(p)).collect();
+                extract(&z, &archive, &h, &ix, &picks, "", false, out.map(|o| root.join(o)), false, threads, false)
+            };
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            let same = |p: &Path, f: &(&str, Vec<u8>, u32)| {
+                assert_eq!(mode(p), f.2, "{}", f.0);
+                chmod(p, 0o600);
+                assert!(fs::read(p).unwrap() == f.1, "{}: bytes", f.0);
+            };
+            for f in &files {
+                for threads in [1, 4] {
+                    let (out, n) = get(&[f.0], None, threads).unwrap();
+                    assert_eq!((out.file_name(), n), (Path::new(f.0).file_name(), f.1.len() as u64));
+                    same(&out, f);
+                    fs::remove_file(out).unwrap();
+                }
+            }
+            // a folder becomes the output; several picks keep their paths
+            let (out, _) = get(&["./sub/deep/"], None, 4).unwrap();
+            assert_eq!((out.clone(), mode(&out)), (root.join("deep"), 0o750));
+            assert!(out.join("none").is_dir());
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 5);
+            files.iter().filter_map(|f| Some((f.0.strip_prefix("sub/deep/")?, f))).for_each(|(n, f)| same(&out.join(n), f));
+            let (out, _) = get(&["a.txt", "sub/deep", "sub/deep/raw"], Some("some"), 4).unwrap();
+            assert_eq!(mode(&out.join("sub/deep")), 0o750);
+            assert!(!out.join("a.txt.more").exists() && !out.join("sub/b.bin").exists());
+            files.iter().filter(|f| f.0 == "a.txt" || f.0.starts_with("sub/deep")).for_each(|f| same(&out.join(f.0), f));
+            let (out, _) = get(&["."], Some("all"), 4).unwrap();
+            files.iter().for_each(|f| same(&out.join(f.0), f));
+            // several of a folder, without its path
+            let picks = ["sub/deep/raw", "sub/deep/none"].map(String::from);
+            let (out, _) = extract(&z, &archive, &h, &ix, &picks, "sub/deep", false, Some(root.join("few")), false, 4, false).unwrap();
+            assert_eq!((fs::read_dir(&out).unwrap().count(), mode(&out)), (2, 0o750));
+            assert!(out.join("raw").is_file() && out.join("none").is_dir());
+            // the same into a folder that has things, which keeps its own mode
+            fs::write(out.join("mine"), b"kept").unwrap();
+            fs::write(out.join("raw"), b"old").unwrap();
+            chmod(&out, 0o700);
+            extract(&z, &archive, &h, &ix, &picks, "sub/deep", true, Some(out.clone()), true, 4, false).unwrap();
+            assert_eq!((fs::read_dir(&out).unwrap().count(), mode(&out)), (3, 0o700));
+            same(&out.join("raw"), files.iter().find(|f| f.0 == "sub/deep/raw").unwrap());
+            // no such path, and an output that exists; nothing is left behind
+            assert!(get(&["a.tx"], Some("no"), 4).is_err() && get(&["a.txt"], Some("all"), 4).is_err());
+            let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
+            assert!(left.is_empty(), "{left:?}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}
 
 /// Bit of an entry's kind byte: its permission bits follow the path.
 const MODE: u8 = 0x80;
@@ -2668,5 +3393,1682 @@ mod tests {
         fs::create_dir(&odd).unwrap();
         assert!(scan(&root, &[]).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+pub(crate) mod dedup {
+    //! Repeated content across the files of a folder, beyond whole-file duplicates.
+    //!
+    //! Files are cut into content-defined chunks (gear rolling hash, ~256 bytes on average, so a
+    //! boundary depends only on the bytes around it and survives insertions earlier in the
+    //! file). A chunk whose bytes already appeared earlier in the stream becomes a copy of that
+    //! spot; neighbouring copies merge into runs, and every run is confirmed byte by byte.
+    //! Unpacking rebuilds copies from the files already written, so they cost no RAM and the
+    //! compressor never sees them. LZ windows reach megabytes back; this reaches across the
+    //! whole folder (rebuilt programs, per-profile copies of the same libraries, ...).
+
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+
+    const AVG_BITS_DEFAULT: u32 = 8;
+
+    /// log2 of the average chunk size (dev override: NZ_CDC).
+    fn avg_bits() -> u32 {
+        #[cfg(feature = "tune")]
+        {
+            static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            return *B.get_or_init(|| crate::sys::dev_num("NZ_CDC", AVG_BITS_DEFAULT));
+        }
+        #[cfg(not(feature = "tune"))]
+        AVG_BITS_DEFAULT
+    }
+    /// Smaller files are left whole.
+    pub const MIN_FILE: u64 = 16 << 10;
+
+    /// A piece of a file: bytes carried in the stream, or a copy of `len` bytes from offset
+    /// `off` of the earlier entry `src` (or of the same file, further back).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Seg {
+        Lit(u64),
+        Copy { src: usize, off: u64, len: u64 },
+    }
+
+    impl Seg {
+        pub fn len(&self) -> u64 {
+            match *self {
+                Seg::Lit(l) => l,
+                Seg::Copy { len, .. } => len,
+            }
+        }
+    }
+
+    const fn gear_table() -> [u64; 256] {
+        let mut t = [0u64; 256];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut i = 0;
+        while i < 256 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            t[i] = s;
+            i += 1;
+        }
+        t
+    }
+
+    static GEAR: [u64; 256] = gear_table();
+
+    /// Content key of a chunk (64-bit; equal keys are only candidates, see `confirm`).
+    pub fn chunk_key(c: &[u8]) -> u64 {
+        let (mut x, mut y) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+        // two independent chains, alternate words each: twice the speed of one chain
+        let mut w = c.chunks_exact(16);
+        for v in &mut w {
+            let a = u64::from_le_bytes(v[..8].try_into().unwrap());
+            let b = u64::from_le_bytes(v[8..].try_into().unwrap());
+            x = (x ^ a).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+            y = (y ^ b).wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(31);
+        }
+        for &b in w.remainder() {
+            x = (x ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let k = x ^ y.rotate_left(17) ^ (c.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        k ^ (k >> 29)
+    }
+
+    /// End of the chunk starting at `s` in `b` (`last`: no more bytes follow `b`), or None if
+    /// more bytes are needed to find it. (The plain reference for the chunker's fast path.)
+    #[cfg(test)]
+    fn chunk_end(b: &[u8], s: usize, last: bool) -> Option<usize> {
+        let bits = avg_bits();
+        let (min_chunk, max_chunk) = (1usize << (bits - 2), 1usize << (bits + 3));
+        let lim = (s + max_chunk).min(b.len());
+        // the hash only depends on the last 64 bytes, so it starts just before MIN_CHUNK
+        let mut i = s + min_chunk.saturating_sub(64);
+        if i >= lim {
+            return if lim - s == max_chunk || last { Some(lim) } else { None };
+        }
+        let mut h = 0u64;
+        while i < lim {
+            h = (h << 1).wrapping_add(GEAR[b[i] as usize]);
+            i += 1;
+            if i - s >= min_chunk && h >> (64 - bits) == 0 {
+                return Some(i);
+            }
+        }
+        if lim - s == max_chunk || last { Some(lim) } else { None }
+    }
+
+    /// The chunks of a file in order: (key, length) (the plain reference for `chunk_round`).
+    #[cfg(test)]
+    fn chunk_file(p: &Path, size: u64) -> io::Result<Vec<(u64, u32)>> {
+        use std::io::Read;
+        let mut f = File::open(p)?.take(size);
+        let mut out = Vec::with_capacity((size >> avg_bits()) as usize + 1);
+        let mut buf = vec![0u8; 4 << 20];
+        let mut have = 0usize;
+        let mut eof = false;
+        loop {
+            while !eof && have < buf.len() {
+                let n = f.read(&mut buf[have..])?;
+                if n == 0 {
+                    eof = true;
+                }
+                have += n;
+            }
+            let b = &buf[..have];
+            let mut s = 0;
+            while s < have {
+                match chunk_end(b, s, eof) {
+                    Some(e) => {
+                        out.push((chunk_key(&b[s..e]), (e - s) as u32));
+                        s = e;
+                    }
+                    None => break,
+                }
+            }
+            if eof {
+                return Ok(out);
+            }
+            buf.copy_within(s..have, 0);
+            have -= s;
+        }
+    }
+
+    /// Positions (`base` + index + 1) in `b[from..]` after which the gear hash of the bytes so
+    /// far has its top `bits` bits clear. The hash only remembers the last 64 bytes, so four
+    /// lanes, each started 64 bytes early, run side by side (the hash is a serial chain of
+    /// one shift and one add per byte) and give the same positions as one pass from b[0].
+    fn gear_cands(b: &[u8], from: usize, bits: u32, base: u64, out: &mut Vec<u64>) {
+        // the shift as a constant: with it in a register the loop ran out of registers and
+        // kept a hash on the stack (a store and a load in its chain every byte)
+        match bits {
+            6 => gear_k::<58>(b, from, base, out),
+            7 => gear_k::<57>(b, from, base, out),
+            8 => gear_k::<56>(b, from, base, out),
+            9 => gear_k::<55>(b, from, base, out),
+            10 => gear_k::<54>(b, from, base, out),
+            11 => gear_k::<53>(b, from, base, out),
+            12 => gear_k::<52>(b, from, base, out),
+            _ => gear_k::<56>(b, from, base, out),
+        }
+    }
+
+    /// `gear_cands` for a hash that must have its top `64 - SH` bits zero.
+    fn gear_k<const SH: u32>(b: &[u8], from: usize, base: u64, out: &mut Vec<u64>) {
+        let g = |h: u64, c: u8| (h << 1).wrapping_add(GEAR[c as usize]);
+        let warm = |p: usize| b[p.saturating_sub(64)..p].iter().fold(0u64, |h, &c| g(h, c));
+        let q = (b.len() - from) / 4;
+        let p = [from, from + q, from + 2 * q, from + 3 * q];
+        let (mut h0, mut h1, mut h2, mut h3) = (warm(p[0]), warm(p[1]), warm(p[2]), warm(p[3]));
+        let mut v: [Vec<u64>; 4] = std::array::from_fn(|_| Vec::with_capacity((q >> (64 - SH)) * 2 + 8));
+        let gt = GEAR.as_ptr();
+        let s0 = b[p[0]..].as_ptr();
+        for j in 0..q {
+            // safety: p[0] + j + 3q < p[3] + q <= b.len(), and a byte indexes the 256 entries
+            unsafe {
+                h0 = (h0 << 1).wrapping_add(*gt.add(*s0.add(j) as usize));
+                h1 = (h1 << 1).wrapping_add(*gt.add(*s0.add(j + q) as usize));
+                h2 = (h2 << 1).wrapping_add(*gt.add(*s0.add(j + 2 * q) as usize));
+                h3 = (h3 << 1).wrapping_add(*gt.add(*s0.add(j + 3 * q) as usize));
+            }
+            if (h0 >> SH == 0) | (h1 >> SH == 0) | (h2 >> SH == 0) | (h3 >> SH == 0) {
+                push4(&mut v, [h0, h1, h2, h3], base + (p[0] + j) as u64 + 1, q as u64, SH);
+            }
+        }
+        for x in &v {
+            out.extend_from_slice(x);
+        }
+        for (i, &c) in b.iter().enumerate().skip(p[3] + q) {
+            h3 = g(h3, c);
+            if h3 >> SH == 0 {
+                out.push(base + i as u64 + 1);
+            }
+        }
+    }
+
+    /// The lanes of `hs` at a candidate (lane k is `at + k * q`), out of the hot loop.
+    #[cold]
+    #[inline(never)]
+    fn push4(v: &mut [Vec<u64>; 4], hs: [u64; 4], at: u64, q: u64, sh: u32) {
+        for k in 0..4 {
+            if hs[k] >> sh == 0 {
+                v[k].push(at + k as u64 * q);
+            }
+        }
+    }
+
+    /// Bytes per chunking job: small enough that a slice stays in cache from reading to
+    /// hashing to keying.
+    pub const SLICE: u64 = 4 << 20;
+
+    /// One slice's chunks, found as if a chunk began at the slice start: (start, key, len),
+    /// and the candidate positions (see `chunk_round`).
+    pub struct SliceChunks {
+        starts: Vec<u64>,
+        keys: Vec<(u64, u32)>,
+        cands: Vec<u64>,
+    }
+
+    /// The bytes [b0, b1) of a file of `size` bytes that `chunk_slice` needs for slice [s, e).
+    pub fn slice_window(s: u64, e: u64, size: u64) -> (u64, u64) {
+        let max_chunk = 1u64 << (avg_bits() + 3);
+        (s.saturating_sub(64), (e + max_chunk).min(size))
+    }
+
+    /// The chunks of slice [s, e) of a file of `size` bytes, from its bytes `b` = [b0, b1) (see
+    /// `slice_window`).
+    pub fn chunk_slice(b: &[u8], b0: u64, s: u64, e: u64, size: u64) -> SliceChunks {
+        let bits = avg_bits();
+        let (min_chunk, max_chunk) = (1u64 << (bits - 2), 1u64 << (bits + 3));
+        let b1 = b0 + b.len() as u64;
+        // candidates in (s, b1]
+        let mut cands = Vec::with_capacity(((b1 - s) >> bits) as usize * 2 + 8);
+        gear_cands(b, (s - b0) as usize, bits, b0, &mut cands);
+        // chunks from s, those that start before e
+        let (mut starts, mut keys) = (Vec::new(), Vec::new());
+        let mut p0 = s;
+        let mut ci = 0;
+        while p0 < e {
+            while ci < cands.len() && cands[ci] < p0 + min_chunk {
+                ci += 1;
+            }
+            let lim = (p0 + max_chunk).min(size);
+            let end = if ci < cands.len() && cands[ci] <= lim { cands[ci] } else { lim };
+            starts.push(p0);
+            keys.push((chunk_key(&b[(p0 - b0) as usize..(end - b0) as usize]), (end - p0) as u32));
+            p0 = end;
+        }
+        SliceChunks { starts, keys, cands }
+    }
+
+    /// A file's chunks from its slices' (in order; `d`: the file's bytes).
+    pub fn join(d: &[u8], slices: impl Iterator<Item = SliceChunks>) -> Vec<(u64, u32)> {
+        let bits = avg_bits();
+        let (min_chunk, max_chunk) = (1u64 << (bits - 2), 1u64 << (bits + 3));
+        let size = d.len() as u64;
+        let mut keys: Vec<(u64, u32)> = Vec::with_capacity((size >> bits) as usize + 1);
+        let mut at = 0u64; // the real chain: next chunk starts here
+        for sl in slices {
+            // follow the real chain over the slice's candidates until it meets one of the
+            // slice's own chunk starts
+            let mut ci = 0;
+            loop {
+                if let Ok(i) = sl.starts.binary_search(&at) {
+                    keys.extend_from_slice(&sl.keys[i..]);
+                    let (last_start, last) = (sl.starts[sl.starts.len() - 1], sl.keys[sl.keys.len() - 1]);
+                    at = last_start + last.1 as u64;
+                    break;
+                }
+                if sl.starts.last().is_none_or(|&l| at > l) {
+                    break; // the chain skipped past this slice's chunk starts
+                }
+                while ci < sl.cands.len() && sl.cands[ci] < at + min_chunk {
+                    ci += 1;
+                }
+                let lim = (at + max_chunk).min(size);
+                let end = if ci < sl.cands.len() && sl.cands[ci] <= lim { sl.cands[ci] } else { lim };
+                keys.push((chunk_key(&d[at as usize..end as usize]), (end - at) as u32));
+                at = end;
+            }
+        }
+        keys
+    }
+
+    /// The slices [s, e) a file of `size` bytes is chunked in.
+    pub fn slices(size: u64) -> impl Iterator<Item = (u64, u64)> {
+        let n = size.div_ceil(SLICE).max(1);
+        (0..n).map(move |k| (k * SLICE, ((k + 1) * SLICE).min(size)))
+    }
+
+    /// `chunk_file` for every file of a round at once (its bytes in memory), with the same
+    /// chunks. A boundary depends only on the 64 bytes before it (the gear hash forgets older
+    /// bytes) and on the minimum / maximum chunk length since the previous boundary. So every
+    /// slice of every file is hashed and keyed on its own thread, as if a chunk started at the
+    /// slice start; joining the slices in order, the real chain soon lands on one of the
+    /// slice's boundaries, and from there on the slice's chunks are the real ones (the few
+    /// before are keyed again).
+    fn chunk_round(round: &[&[u8]], threads: usize) -> Vec<Vec<(u64, u32)>> {
+        let jobs: Vec<(usize, u64, u64)> = round.iter().enumerate().flat_map(|(k, d)| slices(d.len() as u64).map(move |(s, e)| (k, s, e))).collect();
+        let done: Vec<SliceChunks> = crate::par::map(&jobs, threads, |&(k, s, e)| {
+            let size = round[k].len() as u64;
+            let (b0, b1) = slice_window(s, e, size);
+            chunk_slice(&round[k][b0 as usize..b1 as usize], b0, s, e, size)
+        });
+        let mut it = done.into_iter();
+        round.iter().map(|d| join(d, it.by_ref().take(slices(d.len() as u64).count()))).collect()
+    }
+
+    /// The chunks of each of a round's files (in memory), for `Dedup::round`. Needs nothing
+    /// from earlier rounds, so the next round is chunked while this one is looked up.
+    pub fn chunk(round: &[&[u8]], threads: usize) -> Vec<Vec<(u64, u32)>> {
+        chunk_round(round, threads)
+    }
+
+    fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+        crate::sys::read_at(f, buf, off)
+    }
+
+    /// Chunk index: open addressing over u64 slots holding a 24-bit key fingerprint and the
+    /// chunk's 40-bit offset (+1) in the files' stream. 8 bytes per chunk, sized from the
+    /// input and capped by the RAM budget; when full, new chunks are no longer indexed.
+    /// A fingerprint match is only a candidate (`confirm` compares the bytes).
+    struct Index {
+        slots: Vec<u64>,
+        used: usize,
+    }
+
+    impl Index {
+        fn new(chunks: u64) -> Index {
+            // all shards together: at most a quarter of the RAM budget (this was per shard, so a
+            // big folder on a small machine could ask for more than all of its RAM)
+            let max = ((crate::sys::mem_budget() / 4 / 8 / SHARDS as u64).max(1 << 17).next_power_of_two() / 2).max(1 << 16);
+            let cap = (chunks + chunks / 2).next_power_of_two().clamp(1 << 16, max);
+            Index { slots: vec![0; cap as usize], used: 0 }
+        }
+        #[inline(always)]
+        fn prefetch(&self, key: u64) {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let i = key as usize & (self.slots.len() - 1);
+                std::arch::x86_64::_mm_prefetch(self.slots.as_ptr().add(i) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = key;
+        }
+        /// The offset of an earlier chunk with this key, else indexes `pos` under it.
+        fn find_or_insert(&mut self, key: u64, pos: u64) -> Option<u64> {
+            let mask = self.slots.len() - 1;
+            let fp = key >> 40;
+            let mut i = key as usize & mask;
+            loop {
+                let v = self.slots[i];
+                if v == 0 {
+                    if self.used < self.slots.len() / 8 * 7 && pos < (1 << 40) - 1 {
+                        self.slots[i] = fp << 40 | (pos + 1);
+                        self.used += 1;
+                    }
+                    return None;
+                }
+                if v >> 40 == fp {
+                    return Some((v & ((1 << 40) - 1)) - 1);
+                }
+                i = (i + 1) & mask;
+            }
+        }
+    }
+
+    /// Copies from earlier in the same file must be at least this long: short ones break the
+    /// coder's context for little gain. Small chunks pay off
+    /// across files, where no coder can reach.
+    const SELF_MIN: u64 = 8 << 10;
+
+    fn push_lit(segs: &mut Vec<Seg>, len: u64) {
+        if let Some(Seg::Lit(l)) = segs.last_mut() {
+            *l += len;
+        } else {
+            segs.push(Seg::Lit(len));
+        }
+    }
+
+    fn push_copy(segs: &mut Vec<Seg>, src: usize, off: u64, len: u64) {
+        if let Some(Seg::Copy { src: s, off: o, len: l }) = segs.last_mut() {
+            if *s == src && *o + *l == off {
+                *l += len;
+                return;
+            }
+        }
+        segs.push(Seg::Copy { src, off, len });
+    }
+
+    /// Files a copy-checking job keeps open at once.
+    const OPEN_PER_JOB: usize = 16;
+
+    /// Index shards (a power of two).
+    const SHARDS: usize = 64;
+
+    /// Repeated chunks across the files of a folder, found round by round in stream order
+    /// (a round's results are final once `round` returns, so its files can be packed while
+    /// later rounds are still being read). The answers do not depend on how the files are cut
+    /// into rounds: every chunk meets the index in stream order either way.
+    pub struct Dedup {
+        shards: Vec<std::sync::Mutex<Index>>,
+        /// every file so far: (entry index, path, offset in the file, length; a file too big
+        /// for one round comes in several parts), and its offset in the files' stream
+        files: Vec<(usize, std::path::PathBuf, u64, u64)>,
+        starts: Vec<u64>,
+        /// the unpacked bundles so far, by entry: their offsets are in the expanded bytes
+        maps: HashMap<usize, std::sync::Arc<crate::unity::Map>>,
+        /// their blocks last unpacked to compare copies with
+        blocks: std::sync::Arc<crate::unity::Shared>,
+        total: u64,
+        t0: std::time::Instant,
+    }
+
+    impl Dedup {
+        /// `est_total`: about how many bytes all rounds hold (sizes the index).
+        pub fn new(est_total: u64) -> Dedup {
+            // the index in shards by key: a chunk only meets earlier chunks with its own key, so
+            // the shards run in parallel, each in stream order, with the same answers
+            let shards = (0..SHARDS).map(|_| std::sync::Mutex::new(Index::new((est_total >> avg_bits()) / SHARDS as u64))).collect();
+            Dedup { shards, files: Vec::new(), starts: Vec::new(), maps: HashMap::new(), blocks: std::sync::Arc::new(crate::unity::Shared::new(crate::unity::SHARED_CAP())), total: 0, t0: std::time::Instant::now() }
+        }
+
+        /// The pieces of the next files (entry index, path, offset, length: a whole file or a
+        /// part of one; in stream order), for each that has at least one copy. Copies only point at pieces that stay literal in
+        /// their file, earlier in the stream. `maps`: per file, its unpacking if it is an
+        /// unpacked bundle (its `data` and lengths are then the expanded bytes; it never copies
+        /// from itself).
+        pub fn round(&mut self, round: &[(usize, &Path, u64, u64)], data: &[&[u8]], maps: &[Option<std::sync::Arc<crate::unity::Map>>], chunks: Vec<Vec<(u64, u32)>>, threads: usize) -> io::Result<Vec<Option<Vec<Seg>>>> {
+            let o0 = self.files.len();
+            for (f, m) in round.iter().zip(maps) {
+                if let Some(m) = m {
+                    self.maps.insert(f.0, m.clone());
+                }
+            }
+            for f in round {
+                self.starts.push(self.total);
+                self.total += f.3;
+                self.files.push((f.0, f.1.to_path_buf(), f.2, f.3));
+            }
+            let (files, starts, shards, t0, packed, blocks) = (&self.files, &self.starts, &self.shards, self.t0, &self.maps, &self.blocks);
+            let shard_of = |key: u64| ((key >> 34) as usize) & (SHARDS - 1);
+            let tm = crate::sys::dev_flag("NZ_DDT");
+            let lapt = |w: &str| {
+                if tm {
+                    eprintln!("    {w} {}", crate::sys::fixed(t0.elapsed().as_micros(), 1_000_000, 3));
+                }
+            };
+            lapt("chunked");
+            // the round's chunks in parts of about equal count (a part may span files or cover
+            // part of one big file), each sorted into the shards in order: (key, stream offset,
+            // chunk). The parts' first offsets come from one pass over the lengths.
+            let counts: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+            let nk: usize = counts.iter().sum();
+            let part = nk.div_ceil(threads * 2).max(1 << 14);
+            // (file, chunk in file, stream offset, global chunk index) where each part starts
+            let mut heads: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(nk / part + 1);
+            {
+                let mut k = 0usize;
+                for (j, c) in chunks.iter().enumerate() {
+                    let mut at = starts[o0 + j];
+                    for (i, &(_, len)) in c.iter().enumerate() {
+                        if k % part == 0 {
+                            heads.push((j, i, at, k));
+                        }
+                        at += len as u64;
+                        k += 1;
+                    }
+                }
+            }
+            lapt("keys");
+            let parts: Vec<Vec<Vec<(u64, u64, u32)>>> = crate::par::map(&heads, threads, |&(mut j, mut i, mut at, k0)| {
+                let n = part.min(nk - k0);
+                let mut by: Vec<Vec<(u64, u64, u32)>> = vec![Vec::with_capacity(n / SHARDS * 2); SHARDS];
+                for k in k0..k0 + n {
+                    while i >= chunks[j].len() {
+                        j += 1;
+                        i = 0;
+                        at = starts[o0 + j];
+                    }
+                    let (key, len) = chunks[j][i];
+                    by[shard_of(key)].push((key, at, k as u32));
+                    at += len as u64;
+                    i += 1;
+                }
+                by
+            });
+            lapt("by");
+            // per chunk: the earlier position + 1, or 0 (zeroed memory comes free from the OS)
+            let mut found_mem = vec![0u64; nk];
+            // safety: AtomicU64 has the size and alignment of u64, and found_mem is not used
+            // otherwise while `found` lives
+            let found: &[std::sync::atomic::AtomicU64] = unsafe { &*(found_mem.as_mut_slice() as *mut [u64] as *const [std::sync::atomic::AtomicU64]) };
+            let ids: Vec<usize> = (0..SHARDS).collect();
+            crate::par::map(&ids, threads, |&sh| {
+                let mut ix = shards[sh].lock().unwrap();
+                for p in &parts {
+                    let v = &p[sh];
+                    for (i, &(key, at, k)) in v.iter().enumerate() {
+                        if let Some(&(next, ..)) = v.get(i + 8) {
+                            ix.prefetch(next);
+                        }
+                        if let Some(pos) = ix.find_or_insert(key, at) {
+                            found[k as usize].store(pos + 1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+            lapt("hits");
+            let mut kbase = Vec::with_capacity(counts.len());
+            let mut acc = 0;
+            for &c in &counts {
+                kbase.push(acc);
+                acc += c;
+            }
+            lapt("found");
+            let fis: Vec<usize> = (0..chunks.len()).collect();
+            let res = crate::par::map(&fis, threads, |&j| {
+                let ch = &chunks[j];
+                let fi = o0 + j;
+                let mut segs = Vec::new();
+                for (i, &(_, len)) in ch.iter().enumerate() {
+                    let len = len as u64;
+                    match found[kbase[j] + i].load(std::sync::atomic::Ordering::Relaxed) {
+                        0 => push_lit(&mut segs, len),
+                        pos1 => {
+                            let pos = pos1 - 1;
+                            let sf = starts.partition_point(|&x| x <= pos) - 1;
+                            push_copy(&mut segs, files[sf].0, files[sf].2 + pos - starts[sf], len);
+                        }
+                    }
+                }
+                // every copy is kept, even a near one: the LZ coder only sees its own block;
+                // short copies within the file go back to it
+                let mut kept = Vec::with_capacity(segs.len());
+                for g in segs {
+                    match g {
+                        Seg::Copy { src, off, len } => {
+                            if src == files[fi].0 && (len < SELF_MIN || packed.contains_key(&src)) {
+                                push_lit(&mut kept, len);
+                            } else {
+                                push_copy(&mut kept, src, off, len);
+                            }
+                        }
+                        Seg::Lit(l) => push_lit(&mut kept, l),
+                    }
+                }
+                if kept.iter().any(|g| matches!(g, Seg::Copy { .. })) { Some(kept) } else { None }
+            });
+            let out = res;
+                let path_of = |e: usize| files[files.partition_point(|f| f.0 < e)].1.as_path();
+            // every copy is compared with its source on its own: all files' copies, in groups,
+            // on every thread (a few big files would leave most threads idle)
+            let mut items: Vec<(usize, u64, usize, u64, u64)> = Vec::new(); // (file, at, src, off, len)
+            for (fi, segs) in out.iter().enumerate() {
+                let mut at = 0u64;
+                for g in segs.iter().flatten() {
+                    if let Seg::Copy { src, off, len } = *g {
+                        items.push((o0 + fi, at, src, off, len));
+                    }
+                    at += g.len();
+                }
+            }
+            if tm {
+                eprintln!("  dedup: {} copies, {} MB to confirm", items.len(), items.iter().map(|i| i.4).sum::<u64>() >> 20);
+            }
+            // compared in source order: a group reads each source (an unpacked bundle's block)
+            // once, not once per copy
+            let mut keyed: Vec<(u128, u64)> = items.iter().enumerate().map(|(k, it)| (((it.2 as u128) << 64) | it.3 as u128, k as u64)).collect();
+            crate::sys::sort_keyed(&mut keyed);
+            let order: Vec<u32> = keyed.iter().map(|k| k.1 as u32).collect();
+            let mut groups: Vec<&[u32]> = Vec::new();
+            let (mut g0, mut bytes) = (0usize, 0u64);
+            for (k, &it) in order.iter().enumerate() {
+                bytes += items[it as usize].4;
+                if bytes >= 4 << 20 || k - g0 >= 1024 {
+                    groups.push(&order[g0..=k]);
+                    (g0, bytes) = (k + 1, 0);
+                }
+            }
+            if g0 < order.len() {
+                groups.push(&order[g0..]);
+            }
+            // bytes [off, off + len) of entry `e` if this round holds them in memory
+            // (`round` is ordered by entry index and offset, so binary search finds it in O(log n))
+            let in_round = |e: usize, off: u64, len: u64| -> Option<&[u8]> {
+                let mut k = round.partition_point(|x| x.0 < e);
+                while k < round.len() && round[k].0 == e {
+                    let (_, _, o, l) = round[k];
+                    if o <= off && off + len <= o + l {
+                        return Some(&data[k][(off - o) as usize..(off - o + len) as usize]);
+                    }
+                    k += 1;
+                }
+                None
+            };
+            let ok: Vec<Result<Vec<bool>, (usize, io::Error)>> = crate::par::map(&groups, threads, |g| {
+                let mut open: HashMap<usize, File> = HashMap::new();
+                let mut scratch = vec![0u8; 1 << 20];
+                // Small read-ahead buffer for tiny copies from earlier rounds: items are sorted by
+                // (src, off), so nearby copies from the same file hit this buffer instead of doing
+                // one pread syscall per ~300-byte copy.
+                const CBUF: usize = 64 << 10;
+                let mut cbuf = vec![0u8; CBUF];
+                let mut csrc: usize = usize::MAX;
+                let mut coff: u64 = 0;
+                let mut clen: usize = 0;
+                let mut cache = crate::unity::SharedView { shared: blocks.clone(), packed: Vec::new() };
+                let mut r = Vec::with_capacity(g.len());
+                for &it in g.iter() {
+                    let (fi, at, src, off, len) = items[it as usize];
+                    let j = fi - o0;
+                    let own = &data[j][at as usize..(at + len) as usize];
+                    let same = match in_round(src, off, len) {
+                        Some(s) => s == own,
+                        None => {
+                            if !open.contains_key(&src) {
+                                // a few handles per job: jobs run on every thread, and the process
+                                // may only hold so many files open
+                                if open.len() >= OPEN_PER_JOB {
+                                    open.clear();
+                                }
+                                open.insert(src, File::open(path_of(src)).map_err(|x| (fi, x))?);
+                            }
+                            match packed.get(&src) {
+                                Some(m) => same_unp(own, m, &open[&src], off, &mut scratch, &mut cache).map_err(|x| (fi, x))?,
+                                None if len <= CBUF as u64 => {
+                                    if csrc == src && off >= coff && off + len <= coff + clen as u64 {
+                                        let s0 = (off - coff) as usize;
+                                        cbuf[s0..s0 + len as usize] == *own
+                                    } else {
+                                        let n = read_some_at(&open[&src], &mut cbuf, off).map_err(|x| (fi, x))?;
+                                        csrc = src;
+                                        coff = off;
+                                        clen = n;
+                                        if n < len as usize {
+                                            return Err((fi, io::ErrorKind::UnexpectedEof.into()));
+                                        }
+                                        cbuf[..len as usize] == *own
+                                    }
+                                }
+                                None => same_at(own, &open[&src], off, &mut scratch).map_err(|x| (fi, x))?,
+                            }
+                        }
+                    };
+                    r.push(same);
+                }
+                Ok(r)
+            });
+            let mut verdict = vec![false; items.len()];
+            for (r, g) in ok.into_iter().zip(&groups) {
+                match r {
+                    Ok(v) => {
+                        for (&it, same) in g.iter().zip(v) {
+                            verdict[it as usize] = same;
+                        }
+                    }
+                    Err((fi, e)) => return Err(io::Error::new(e.kind(), format!("{}: {e}", files[fi].1.display()))),
+                }
+            }
+            let mut verdict = verdict.into_iter();
+            let res = out
+                .into_iter()
+                .map(|segs| {
+                    let segs = segs?;
+                    let mut kept = Vec::with_capacity(segs.len());
+                    for g in segs {
+                        match g {
+                            Seg::Copy { src, off, len } if verdict.next().unwrap_or(false) => push_copy(&mut kept, src, off, len),
+                            g => push_lit(&mut kept, g.len()),
+                        }
+                    }
+                    kept.iter().any(|g| matches!(g, Seg::Copy { .. })).then_some(kept)
+                })
+                .collect();
+            if tm {
+                eprintln!("  dedup: confirmed at {}s", crate::sys::fixed(t0.elapsed().as_micros(), 1_000_000, 3));
+            }
+            if tm {
+                eprintln!("  dedup: {} files {} MB so far", self.files.len(), self.total >> 20);
+            }
+            Ok(res)
+        }
+    }
+
+    /// Compares `a` with the same number of expanded bytes at `off` of bundle `b`.
+    fn same_unp(a: &[u8], m: &crate::unity::Map, b: &File, off: u64, buf: &mut [u8], cache: &mut impl crate::unity::Blocks) -> io::Result<bool> {
+        let mut done = 0usize;
+        while done < a.len() {
+            let k = (a.len() - done).min(buf.len());
+            m.read(b, off + done as u64, &mut buf[..k], cache)?;
+            if a[done..done + k] != buf[..k] {
+                return Ok(false);
+            }
+            done += k;
+        }
+        Ok(true)
+    }
+
+    /// Reads up to `buf.len()` bytes at `off` (stops at EOF).
+    fn read_some_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        crate::sys::read_some_at(f, buf, off)
+    }
+
+    /// Compares `a` with the same number of bytes at `off` of `b`.
+    fn same_at(a: &[u8], b: &File, off: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let mut done = 0usize;
+        while done < a.len() {
+            let k = (a.len() - done).min(buf.len());
+            read_at(b, &mut buf[..k], off + done as u64)?;
+            if a[done..done + k] != buf[..k] {
+                return Ok(false);
+            }
+            done += k;
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn big_file_chunks_match() {
+            let mut x = 5u64;
+            let mut v: Vec<u8> = (0..11_000_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % 7) as u8 * 31
+                })
+                .collect();
+            let rep = v[100_000..900_000].to_vec();
+            v.extend_from_slice(&rep);
+            v.extend(std::iter::repeat_n(0u8, 200_000));
+            let p = std::env::temp_dir().join(format!("nzip-dedup-test-{}", std::process::id()));
+            std::fs::write(&p, &v).unwrap();
+            let a = super::chunk_file(&p, v.len() as u64).unwrap();
+            // a file cut in several slices, and small files next to it
+            let q = p.with_extension("small");
+            std::fs::write(&q, &v[..300_000]).unwrap();
+            let b = super::chunk_file(&q, 300_000).unwrap();
+            let r = super::chunk_round(&[&v[..], &v[..300_000], &v[..]], 4);
+            assert!(r[0] == a && r[1] == b && r[2] == a);
+            let _ = std::fs::remove_file(&q);
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+pub(crate) mod unity {
+    //! Unity asset bundles (UnityFS) whose blocks are LZ4: such a file goes into the stream
+    //! with its blocks unpacked, so the compressor sees the assets themselves (LZ4 leaves most
+    //! of their redundancy in place; unpacked, a game's bundles came out 37% smaller). On
+    //! unpacking, each block is packed again with the same LZ4 coder, which gives back the
+    //! file's exact bytes.
+    //!
+    //! A file is only stored unpacked when every block was checked to pack back to its exact
+    //! bytes (`expand`): any other LZ4 coder, setting or version leaves the file as it is.
+    //!
+    //! ```text
+    //! file     = header [blocks info] [padding] block* tail      (blocks info not at the end)
+    //! stream   = header [blocks info] [padding] unpacked_block* tail
+    //! ```
+    //! The block layout goes into the folder manifest (`Map`): unpacking needs no header,
+    //! and a bundle's unpacked bytes can be read back from the packed file once written.
+
+    /// Most bytes a file may grow to when unpacked (its round is held in memory).
+    pub const MAX_UNPACKED: usize = 1 << 30;
+    /// Largest block (Unity writes 128 KB).
+    const MAX_BLOCK: u32 = 1 << 22;
+
+    #[derive(Clone, Copy)]
+    pub struct Blk {
+        /// unpacked and packed size
+        pub u: u32,
+        pub c: u32,
+        /// LZ4 (else stored)
+        pub lz: bool,
+    }
+
+    pub struct Layout {
+        /// where the first block starts (same offset in the file and in the stream)
+        pub start: usize,
+        pub blocks: Vec<Blk>,
+    }
+
+    pub enum Parse {
+        /// the layout needs bytes past the end of those given (all of them are header)
+        More,
+        Bad,
+        Ok(Layout),
+    }
+
+    /// Whether `b` starts like a UnityFS bundle.
+    pub fn looks(b: &[u8]) -> bool {
+        b.len() >= 64 && b.starts_with(b"UnityFS\0")
+    }
+
+    /// The block layout from the start of a bundle (or of its stream bytes).
+    pub fn layout(b: &[u8]) -> Parse {
+        struct R<'a>(&'a [u8], usize);
+        enum E {
+            More,
+            Bad,
+        }
+        impl R<'_> {
+            fn take(&mut self, n: usize) -> Result<&[u8], E> {
+                let s = self.0.get(self.1..self.1.checked_add(n).ok_or(E::Bad)?).ok_or(E::More)?;
+                self.1 += n;
+                Ok(s)
+            }
+            fn u32(&mut self) -> Result<u32, E> {
+                Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+            }
+            fn cstr(&mut self) -> Result<(), E> {
+                let rest = &self.0[self.1.min(self.0.len())..];
+                match rest.iter().take(256).position(|&c| c == 0) {
+                    Some(k) => {
+                        self.1 += k + 1;
+                        Ok(())
+                    }
+                    None if rest.len() < 256 => Err(E::More),
+                    None => Err(E::Bad),
+                }
+            }
+            fn align16(&mut self) {
+                self.1 = (self.1 + 15) & !15;
+            }
+        }
+        let run = || -> Result<Layout, E> {
+            let mut r = R(b, 0);
+            if r.take(8)? != b"UnityFS\0" {
+                return Err(E::Bad);
+            }
+            let ver = r.u32()?;
+            if !(6..=8).contains(&ver) {
+                return Err(E::Bad);
+            }
+            r.cstr()?;
+            r.cstr()?;
+            r.take(8)?; // total size
+            let (csz, usz, flags) = (r.u32()? as usize, r.u32()? as usize, r.u32()?);
+            // blocks info at the end of the file: not known until the end (left as it is)
+            if flags & 0x80 != 0 || usz > 1 << 26 || csz > 1 << 26 {
+                return Err(E::Bad);
+            }
+            if ver >= 7 {
+                r.align16();
+            }
+            let packed = r.take(csz)?;
+            let mut info = vec![0; usz];
+            match flags & 0x3f {
+                0 if csz == usz => info.copy_from_slice(packed),
+                2 | 3 if lz4_decode(packed, &mut info) => {}
+                _ => return Err(E::Bad),
+            }
+            // 16-byte hash, block count, blocks (then the files' directory)
+            let n = info.get(16..20).map(|c| i32::from_be_bytes(c.try_into().unwrap())).ok_or(E::Bad)?;
+            if !(0..=1 << 20).contains(&n) || 20 + 10 * n as usize > info.len() {
+                return Err(E::Bad);
+            }
+            let blocks = info[20..20 + 10 * n as usize]
+                .chunks_exact(10)
+                .map(|q| {
+                    let u = u32::from_be_bytes(q[..4].try_into().unwrap());
+                    let c = u32::from_be_bytes(q[4..8].try_into().unwrap());
+                    let lz = match u16::from_be_bytes([q[8], q[9]]) & 0x3f {
+                        0 if u == c => false,
+                        2 | 3 if c <= u + u / 255 + 16 => true,
+                        _ => return Err(E::Bad),
+                    };
+                    if u == 0 || u > MAX_BLOCK {
+                        return Err(E::Bad);
+                    }
+                    Ok(Blk { u, c, lz })
+                })
+                .collect::<Result<Vec<_>, E>>()?;
+            if flags & 0x200 != 0 {
+                r.align16();
+            }
+            Ok(Layout { start: r.1, blocks })
+        };
+        match run() {
+            Ok(l) => Parse::Ok(l),
+            Err(E::More) => Parse::More,
+            Err(E::Bad) => Parse::Bad,
+        }
+    }
+
+    /// A block's place in the stream bytes (`x`) and in the file (`f`).
+    #[derive(Clone, Copy)]
+    pub struct MBlk {
+        pub x: u64,
+        pub f: u64,
+        pub u: u32,
+        pub c: u32,
+        pub lz: bool,
+    }
+
+    /// Where an unpacked bundle's blocks sit in its stream bytes and in its file: the header
+    /// before `start` and the tail after the blocks are the same bytes in both.
+    pub struct Map {
+        pub start: u64,
+        pub blocks: Vec<MBlk>,
+        /// stream length, file size
+        pub xs: u64,
+        pub size: u64,
+    }
+
+    /// Where `Map::read` gets unpacked lz blocks from.
+    pub trait Blocks {
+        /// Copies bytes [o, o + out.len()) of lz block `k` of `map` (packed in `f`) to `out`.
+        fn copy(&mut self, map: &Map, f: &std::fs::File, k: usize, o: usize, out: &mut [u8]) -> std::io::Result<()>;
+    }
+
+    /// Unpacked blocks shared by threads, up to a number of bytes (the oldest go first): for
+    /// copies from bundles of earlier rounds, which many files take the same blocks from.
+    pub struct Shared {
+        map: std::sync::Mutex<(std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u8>>>, std::collections::VecDeque<(usize, usize)>, usize)>,
+        cap: usize,
+    }
+
+    /// The usual cap of a `Shared` cache: a sixteenth of the RAM budget, at most 256 MB.
+    #[allow(non_snake_case)]
+    pub fn SHARED_CAP() -> usize {
+        (crate::sys::mem_budget() / 16).min(256 << 20) as usize
+    }
+
+    impl Shared {
+        pub fn new(cap: usize) -> Shared {
+            Shared { map: Default::default(), cap }
+        }
+    }
+
+    /// A thread's view of a `Shared` cache.
+    pub struct SharedView {
+        pub shared: std::sync::Arc<Shared>,
+        pub packed: Vec<u8>,
+    }
+
+    impl Blocks for SharedView {
+        fn copy(&mut self, map: &Map, f: &std::fs::File, k: usize, o: usize, out: &mut [u8]) -> std::io::Result<()> {
+            let key = (map as *const Map as usize, k);
+            let hit = self.shared.map.lock().unwrap().0.get(&key).cloned();
+            let raw = match hit {
+                Some(r) => r,
+                None => {
+                    let mut raw = Vec::new();
+                    map.unpack(f, k, &mut self.packed, &mut raw)?;
+                    let raw = std::sync::Arc::new(raw);
+                    let mut g = self.shared.map.lock().unwrap();
+                    let (m, order, bytes) = &mut *g;
+                    if m.insert(key, raw.clone()).is_none() {
+                        order.push_back(key);
+                        *bytes += raw.len();
+                        while *bytes > self.shared.cap {
+                            let Some(old) = order.pop_front() else { break };
+                            if let Some(r) = m.remove(&old) {
+                                *bytes -= r.len();
+                            }
+                        }
+                    }
+                    raw
+                }
+            };
+            out.copy_from_slice(&raw[o..o + out.len()]);
+            Ok(())
+        }
+    }
+
+    impl Map {
+        fn new(start: u64, blocks: &[Blk], xs: u64, size: u64) -> Option<Map> {
+            let (mut x, mut f) = (start, start);
+            let mut v = Vec::with_capacity(blocks.len());
+            for b in blocks {
+                if b.u == 0 || b.u > MAX_BLOCK || (!b.lz && b.u != b.c) {
+                    return None;
+                }
+                v.push(MBlk { x, f, u: b.u, c: b.c, lz: b.lz });
+                x += b.u as u64;
+                f += b.c as u64;
+            }
+            // the same tail after the blocks in both
+            (x <= xs && f <= size && xs - x == size - f).then_some(Map { start, blocks: v, xs, size })
+        }
+
+        /// How far into the packed file stream bytes below `end` lie.
+        pub fn file_end(&self, end: u64) -> u64 {
+            if end <= self.start {
+                return end;
+            }
+            let k = self.blocks.partition_point(|b| b.x + (b.u as u64) < end);
+            match self.blocks.get(k) {
+                Some(b) if b.x < end => {
+                    if b.lz {
+                        b.f + b.c as u64
+                    } else {
+                        b.f + (end - b.x)
+                    }
+                }
+                _ => end + self.size - self.xs,
+            }
+        }
+
+        /// The layout in a manifest: start, count, then per block u and (c << 1 | lz).
+        pub fn put(&self, m: &mut Vec<u8>) {
+            use crate::container::write_varint;
+            write_varint(m, self.start);
+            write_varint(m, self.blocks.len() as u64);
+            for b in &self.blocks {
+                write_varint(m, b.u as u64);
+                write_varint(m, (b.c as u64) << 1 | b.lz as u64);
+            }
+        }
+
+        /// Reads `put`'s layout of a bundle with this stream length and size.
+        pub fn get(r: &mut impl std::io::Read, xs: u64, size: u64) -> std::io::Result<Map> {
+            use crate::container::read_varint;
+            let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad bundle in archive");
+            let start = read_varint(r)?;
+            let n = read_varint(r)?;
+            if n > 1 << 20 {
+                return Err(bad());
+            }
+            let mut blocks = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let u = read_varint(r)?;
+                let c = read_varint(r)?;
+                if u > MAX_BLOCK as u64 || c >> 1 > MAX_BLOCK as u64 * 2 {
+                    return Err(bad());
+                }
+                blocks.push(Blk { u: u as u32, c: (c >> 1) as u32, lz: c & 1 == 1 });
+            }
+            Map::new(start, &blocks, xs, size).ok_or_else(bad)
+        }
+
+        /// Unpacks lz block `k` from the packed file `f`.
+        pub fn unpack(&self, f: &std::fs::File, k: usize, packed: &mut Vec<u8>, raw: &mut Vec<u8>) -> std::io::Result<()> {
+            let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "copy source is too short");
+            let b = &self.blocks[k];
+            packed.resize(b.c as usize, 0);
+            crate::sys::read_at(f, packed, b.f).map_err(|_| bad())?;
+            raw.resize(b.u as usize, 0);
+            if !lz4_decode(packed, raw) {
+                return Err(bad());
+            }
+            Ok(())
+        }
+
+        /// Reads stream bytes [off, off + buf.len()) of the bundle from its packed file `f`
+        /// (its lz blocks unpacked through `cache`).
+        pub fn read(&self, f: &std::fs::File, mut off: u64, buf: &mut [u8], cache: &mut impl Blocks) -> std::io::Result<()> {
+            let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "copy source is too short");
+            if off + buf.len() as u64 > self.xs {
+                return Err(bad());
+            }
+            let mut done = 0;
+            while done < buf.len() {
+                let want = buf.len() - done;
+                // the block holding `off`, if any
+                let k = self.blocks.partition_point(|b| b.x + b.u as u64 <= off);
+                let n = match self.blocks.get(k).filter(|b| b.x <= off) {
+                    Some(b) if b.lz => {
+                        let o = (off - b.x) as usize;
+                        let n = want.min(b.u as usize - o);
+                        cache.copy(self, f, k, o, &mut buf[done..done + n])?;
+                        n
+                    }
+                    Some(b) => {
+                        let n = want.min((b.x + b.u as u64 - off) as usize);
+                        crate::sys::read_at(f, &mut buf[done..done + n], b.f + off - b.x).map_err(|_| bad())?;
+                        n
+                    }
+                    None => {
+                        // header (before the first block) or tail (after the last)
+                        let (fo, lim) = if off < self.start {
+                            (off, self.start)
+                        } else {
+                            (off + self.size - self.xs, self.xs)
+                        };
+                        let n = want.min((lim - off) as usize);
+                        crate::sys::read_at(f, &mut buf[done..done + n], fo).map_err(|_| bad())?;
+                        n
+                    }
+                };
+                done += n;
+                off += n as u64;
+            }
+            Ok(())
+        }
+    }
+
+    /// How bundle `file` unpacks, if it is a bundle that unpacking makes bigger: its layout and
+    /// its unpacked (stream) length. Whether its blocks pack back exactly is only known from
+    /// `unpack_block`.
+    pub fn plan(file: &[u8]) -> Option<(Map, Vec<(usize, Blk)>)> {
+        let Parse::Ok(l) = layout(file) else { return None };
+        let packed: u64 = l.blocks.iter().map(|b| b.c as u64).sum();
+        let unpacked: u64 = l.blocks.iter().map(|b| b.u as u64).sum();
+        let end = l.start as u64 + packed;
+        if end > file.len() as u64 || !l.blocks.iter().any(|b| b.lz) || unpacked <= packed {
+            return None;
+        }
+        let xs = file.len() as u64 - packed + unpacked;
+        if xs > MAX_UNPACKED as u64 {
+            return None;
+        }
+        let map = Map::new(l.start as u64, &l.blocks, xs, file.len() as u64)?;
+        let mut at = l.start;
+        let blocks = l
+            .blocks
+            .into_iter()
+            .map(|b| {
+                let j = (at, b);
+                at += b.c as usize;
+                j
+            })
+            .collect();
+        Some((map, blocks))
+    }
+
+    /// Unpacks one block (`src`, its packed bytes) into `out` (its unpacked length): false
+    /// unless it packs back to exactly `src`.
+    pub fn unpack_block(src: &[u8], lz: bool, out: &mut [u8]) -> bool {
+        if !lz {
+            out.copy_from_slice(src);
+            return true;
+        }
+        lz4_decode(src, out) && lz4_packs_back(out, src)
+    }
+
+    /// Whether `lz4_encode(data)` gives exactly `src`, where `data` is what `src` decodes to.
+    /// The coder's search runs as in `encode`, and each sequence it would write is checked
+    /// against the next one in `src`: the bytes of a match are equal by construction (the
+    /// decoder copied them), so only where it ends is checked, and nothing is written. (The
+    /// same answer as packing again and comparing, at a fraction of the work on data with long
+    /// matches.)
+    pub fn lz4_packs_back(data: &[u8], src: &[u8]) -> bool {
+        if data.len() < 65536 + 11 { packs_back::<true>(data, src) } else { packs_back::<false>(data, src) }
+    }
+
+    /// A sequence of an LZ4 block: (literals, match distance and length less 4), or the last
+    /// one (literals, the token's low bits).
+    enum Seq {
+        Match(usize, usize, usize),
+        Last(usize, u8),
+    }
+
+    fn packs_back<const SMALL: bool>(data: &[u8], src: &[u8]) -> bool {
+        let n = data.len();
+        let hl: u32 = if SMALL { 13 } else { 12 };
+        let hash = |p: usize| -> usize {
+            if SMALL {
+                (rd32(data, p).wrapping_mul(2_654_435_761) >> (32 - hl)) as usize & 8191
+            } else {
+                ((rd64(data, p) << 24).wrapping_mul(889_523_592_379) >> (64 - hl)) as usize & 8191
+            }
+        };
+        let mut i = 0usize;
+        // the next sequence of `src` (its literals skipped: they are `data`'s bytes)
+        let mut next = || -> Option<Seq> {
+            let len = |i: &mut usize, mut v: usize| -> Option<usize> {
+                if v == 15 {
+                    loop {
+                        let b = *src.get(*i)?;
+                        *i += 1;
+                        v += b as usize;
+                        if b != 255 {
+                            break;
+                        }
+                    }
+                }
+                Some(v)
+            };
+            let t = *src.get(i)?;
+            i += 1;
+            let ll = len(&mut i, (t >> 4) as usize)?;
+            i = i.checked_add(ll).filter(|&e| e <= src.len())?;
+            if i == src.len() {
+                return Some(Seq::Last(ll, t & 15));
+            }
+            let off = *src.get(i)? as usize | (*src.get(i + 1)? as usize) << 8;
+            i += 2;
+            Some(Seq::Match(ll, off, len(&mut i, (t & 15) as usize)?))
+        };
+        let mut anchor = 0;
+        if n >= 13 {
+            let ok = TABLE.with(|x| {
+                let t = &mut *x.borrow_mut();
+                t[..1 << hl].fill(0);
+                let (mflimit, mlimit) = (n - 12, n - 5);
+                t[hash(0)] = 0;
+                let mut ip = 1;
+                let mut fh = hash(ip);
+                'outer: loop {
+                    let mut fip = ip;
+                    let mut step = 1;
+                    let mut misses = 1usize << 6;
+                    let mut m;
+                    loop {
+                        let h = fh;
+                        ip = fip;
+                        fip += step;
+                        step = misses >> 6;
+                        misses += 1;
+                        if fip > mflimit + 1 {
+                            break 'outer;
+                        }
+                        m = t[h] as usize;
+                        fh = hash(fip);
+                        t[h] = ip as u32;
+                        if m + 65535 >= ip && rd32(data, m) == rd32(data, ip) {
+                            break;
+                        }
+                    }
+                    while ip > anchor && m > 0 && data[ip - 1] == data[m - 1] {
+                        ip -= 1;
+                        m -= 1;
+                    }
+                    let mut want_ll = ip - anchor;
+                    loop {
+                        let Some(Seq::Match(ll, off, ml)) = next() else { return false };
+                        if ll != want_ll || off != ip - m {
+                            return false;
+                        }
+                        // the coder counts equal bytes from ip + 4 while below mlimit; those up
+                        // to ip + 4 + ml are equal, so it stops there exactly when that is the
+                        // limit or the next byte differs
+                        let e = ip + 4 + ml;
+                        if e > mlimit || (e < mlimit && data[e] == data[e - off]) {
+                            return false;
+                        }
+                        ip = e;
+                        anchor = ip;
+                        if ip > mflimit {
+                            break 'outer;
+                        }
+                        t[hash(ip - 2)] = (ip - 2) as u32;
+                        let h = hash(ip);
+                        m = t[h] as usize;
+                        t[h] = ip as u32;
+                        if m + 65535 >= ip && rd32(data, m) == rd32(data, ip) {
+                            want_ll = 0;
+                            continue;
+                        }
+                        break;
+                    }
+                    ip += 1;
+                    fh = hash(ip);
+                }
+                true
+            });
+            if !ok {
+                return false;
+            }
+        }
+        matches!(next(), Some(Seq::Last(ll, 0)) if ll == n - anchor) && i == src.len()
+    }
+
+    /// Decodes one LZ4 block into exactly `out` (all of it); false if `src` is not such a
+    /// block.
+    pub fn lz4_decode(src: &[u8], out: &mut [u8]) -> bool {
+        let n = out.len();
+        let (mut i, mut o) = (0usize, 0usize);
+        let len = |i: &mut usize, mut v: usize| -> Option<usize> {
+            if v == 15 {
+                loop {
+                    let b = *src.get(*i)?;
+                    *i += 1;
+                    v += b as usize;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            Some(v)
+        };
+        loop {
+            let Some(&t) = src.get(i) else { return false };
+            i += 1;
+            let ll = (t >> 4) as usize;
+            // the common case: few literals and a short, not overlapping match, with room to
+            // copy whole 16 / 18 byte groups (the extra bytes are written over later)
+            if ll < 15 && i + 16 <= src.len() && o + 32 <= n {
+                out[o..o + 16].copy_from_slice(&src[i..i + 16]);
+                o += ll;
+                i += ll;
+                // the last sequence has only literals; it cannot end here (16 bytes were left)
+                let off = src[i] as usize | (src[i + 1] as usize) << 8;
+                i += 2;
+                let ml = (t & 15) as usize;
+                if ml < 15 && off >= 18 && off <= o {
+                    let (a, b) = out.split_at_mut(o);
+                    b[..18].copy_from_slice(&a[o - off..o - off + 18]);
+                    o += ml + 4;
+                    continue;
+                }
+                let Some(ml) = len(&mut i, ml) else { return false };
+                if !lz4_match(out, &mut o, off, ml + 4) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(ll) = len(&mut i, ll) else { return false };
+            if ll > src.len() - i || ll > n - o {
+                return false;
+            }
+            out[o..o + ll].copy_from_slice(&src[i..i + ll]);
+            o += ll;
+            i += ll;
+            if i == src.len() {
+                return o == n;
+            }
+            if i + 2 > src.len() {
+                return false;
+            }
+            let off = src[i] as usize | (src[i + 1] as usize) << 8;
+            i += 2;
+            let Some(ml) = len(&mut i, (t & 15) as usize) else { return false };
+            if !lz4_match(out, &mut o, off, ml + 4) {
+                return false;
+            }
+        }
+    }
+
+    /// Copies `ml` bytes from `off` back to `out[*o..]`; false if they are not all there.
+    #[inline(always)]
+    fn lz4_match(out: &mut [u8], o: &mut usize, off: usize, ml: usize) -> bool {
+        if off == 0 || off > *o || ml > out.len() - *o {
+            return false;
+        }
+        let st = *o - off;
+        if off >= ml {
+            let (a, b) = out.split_at_mut(*o);
+            b[..ml].copy_from_slice(&a[st..st + ml]);
+        } else {
+            // overlapping: repeats the last `off` bytes, in growing steps
+            let mut done = 0;
+            while done < ml {
+                let k = (ml - done).min(*o + done - st);
+                out.copy_within(st..st + k, *o + done);
+                done += k;
+            }
+        }
+        *o += ml;
+        true
+    }
+
+    use crate::codec::{rd32, rd64};
+
+    /// Equal bytes at `a` and `b` (b < a), counting while `a` stays below `lim`.
+    #[inline(always)]
+    fn count(s: &[u8], mut a: usize, mut b: usize, lim: usize) -> usize {
+        let a0 = a;
+        while a + 8 <= lim {
+            let x = rd64(s, a) ^ rd64(s, b);
+            if x != 0 {
+                return a - a0 + (x.trailing_zeros() / 8) as usize;
+            }
+            a += 8;
+            b += 8;
+        }
+        while a < lim && s[a] == s[b] {
+            a += 1;
+            b += 1;
+        }
+        a - a0
+    }
+
+    thread_local!(static TABLE: std::cell::RefCell<Box<[u32; 1 << 13]>> = std::cell::RefCell::new(Box::new([0; 1 << 13])));
+
+    /// Packs `src` as one LZ4 block, appending it to `out`, exactly as LZ4 1.9's default coder
+    /// (LZ4_compress_default) does: 4096-entry table hashed from 5 bytes (inputs under 64 KB +
+    /// 11: 8192 entries hashed from 4 bytes), skip steps that grow every 64 misses, matches up
+    /// to 65535 back. Unity packs bundles with it; any change here changes the bytes it makes.
+    pub fn lz4_encode(src: &[u8], out: &mut Vec<u8>) {
+        if src.len() < 65536 + 11 { encode::<true>(src, out) } else { encode::<false>(src, out) }
+    }
+
+    fn encode<const SMALL: bool>(src: &[u8], out: &mut Vec<u8>) {
+        let n = src.len();
+        let hl: u32 = if SMALL { 13 } else { 12 };
+        // (masked: the table always has 8192 entries)
+        let hash = |p: usize| -> usize {
+            if SMALL {
+                (rd32(src, p).wrapping_mul(2_654_435_761) >> (32 - hl)) as usize & 8191
+            } else {
+                ((rd64(src, p) << 24).wrapping_mul(889_523_592_379) >> (64 - hl)) as usize & 8191
+            }
+        };
+        // the output goes into reserved room: at most n + n / 255 + 16 bytes
+        out.reserve(n + n / 255 + 16);
+        let base = out.len();
+        let o0 = out.spare_capacity_mut().as_mut_ptr() as *mut u8;
+        let mut o = 0usize;
+        // safety (all writes below): `o` stays within the reserved room, which an LZ4 block
+        // of n bytes never outgrows
+        let put = |o: &mut usize, b: u8| unsafe {
+            *o0.add(*o) = b;
+            *o += 1;
+        };
+        let lits = |o: &mut usize, tok: usize, from: usize, to: usize| {
+            let ll = to - from;
+            if ll >= 15 {
+                unsafe { *o0.add(tok) = 15 << 4 };
+                let mut l = ll - 15;
+                while l >= 255 {
+                    put(o, 255);
+                    l -= 255;
+                }
+                put(o, l as u8);
+            } else {
+                unsafe { *o0.add(tok) = (ll as u8) << 4 };
+            }
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(from), o0.add(*o), ll) };
+            *o += ll;
+        };
+        let mut anchor = 0;
+        if n >= 13 {
+            TABLE.with(|x| {
+            let t = &mut *x.borrow_mut();
+            t[..1 << hl].fill(0);
+            let (mflimit, mlimit) = (n - 12, n - 5);
+            t[hash(0)] = 0;
+            let mut ip = 1;
+            let mut fh = hash(ip);
+            'outer: loop {
+                // find a match, stepping faster through data without any
+                let mut fip = ip;
+                let mut step = 1;
+                let mut misses = 1usize << 6;
+                let mut m;
+                loop {
+                    let h = fh;
+                    ip = fip;
+                    fip += step;
+                    step = misses >> 6;
+                    misses += 1;
+                    if fip > mflimit + 1 {
+                        break 'outer;
+                    }
+                    m = t[h] as usize;
+                    fh = hash(fip);
+                    t[h] = ip as u32;
+                    if m + 65535 >= ip && rd32(src, m) == rd32(src, ip) {
+                        break;
+                    }
+                }
+                // extend backwards (m < ip < n)
+                while ip > anchor && m > 0 && unsafe { src.get_unchecked(ip - 1) == src.get_unchecked(m - 1) } {
+                    ip -= 1;
+                    m -= 1;
+                }
+                let mut tok = o;
+                put(&mut o, 0);
+                lits(&mut o, tok, anchor, ip);
+                loop {
+                    let d = ip - m;
+                    put(&mut o, d as u8);
+                    put(&mut o, (d >> 8) as u8);
+                    let mut ml = count(src, ip + 4, m + 4, mlimit);
+                    ip += 4 + ml;
+                    if ml >= 15 {
+                        unsafe { *o0.add(tok) += 15 };
+                        ml -= 15;
+                        while ml >= 255 {
+                            put(&mut o, 255);
+                            ml -= 255;
+                        }
+                        put(&mut o, ml as u8);
+                    } else {
+                        unsafe { *o0.add(tok) += ml as u8 };
+                    }
+                    anchor = ip;
+                    if ip > mflimit {
+                        break 'outer;
+                    }
+                    t[hash(ip - 2)] = (ip - 2) as u32;
+                    let h = hash(ip);
+                    m = t[h] as usize;
+                    t[h] = ip as u32;
+                    // a match right away: no literals
+                    if m + 65535 >= ip && rd32(src, m) == rd32(src, ip) {
+                        tok = o;
+                        put(&mut o, 0);
+                        continue;
+                    }
+                    break;
+                }
+                ip += 1;
+                fh = hash(ip);
+            }
+            });
+        }
+        let tok = o;
+        put(&mut o, 0);
+        lits(&mut o, tok, anchor, n);
+        // safety: the first `o` bytes of the room are written
+        unsafe { out.set_len(base + o) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn lz4_round_trip() {
+            let mut s = 7u64;
+            let mut data = Vec::new();
+            for i in 0..300_000usize {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // text-like with repeats and runs
+                let b = match i % 1000 {
+                    0..=399 => b"the quick brown fox "[i % 20],
+                    400..=499 => 0,
+                    _ => (s >> 59) as u8 + b'a',
+                };
+                data.push(b);
+            }
+            for n in [0, 1, 12, 13, 100, 65546, 65547, 131072, 300_000] {
+                let src = &data[..n];
+                let mut c = Vec::new();
+                lz4_encode(src, &mut c);
+                let mut d = vec![0; n];
+                assert!(lz4_decode(&c, &mut d), "n = {n}");
+                assert_eq!(d, src);
+                // corrupt input is refused, never trusted
+                if c.len() > 4 {
+                    let mut bad = c.clone();
+                    bad.truncate(c.len() / 2);
+                    let mut d = vec![0; n];
+                    assert!(!lz4_decode(&bad, &mut d) || d == src);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod packs_back_tests {
+        use super::*;
+
+        /// (literals, distance, match length) of each sequence, the last one with distance 0
+        fn parse(c: &[u8]) -> Vec<(Vec<u8>, usize, usize)> {
+            let mut i = 0;
+            let mut v = Vec::new();
+            let len = |i: &mut usize, mut x: usize| {
+                if x == 15 {
+                    loop {
+                        let b = c[*i];
+                        *i += 1;
+                        x += b as usize;
+                        if b != 255 {
+                            break;
+                        }
+                    }
+                }
+                x
+            };
+            loop {
+                let t = c[i];
+                i += 1;
+                let ll = len(&mut i, (t >> 4) as usize);
+                let lits = c[i..i + ll].to_vec();
+                i += ll;
+                if i == c.len() {
+                    v.push((lits, 0, 0));
+                    return v;
+                }
+                let off = c[i] as usize | (c[i + 1] as usize) << 8;
+                i += 2;
+                let ml = len(&mut i, (t & 15) as usize) + 4;
+                v.push((lits, off, ml));
+            }
+        }
+
+        fn write(seqs: &[(Vec<u8>, usize, usize)]) -> Vec<u8> {
+            let mut c = Vec::new();
+            let ext = |c: &mut Vec<u8>, mut x: usize| {
+                while x >= 255 {
+                    c.push(255);
+                    x -= 255;
+                }
+                c.push(x as u8);
+            };
+            for (lits, off, ml) in seqs {
+                let ll = lits.len();
+                let m = if *off == 0 { 0 } else { ml - 4 };
+                c.push(((ll.min(15) as u8) << 4) | m.min(15) as u8);
+                if ll >= 15 {
+                    ext(&mut c, ll - 15);
+                }
+                c.extend_from_slice(lits);
+                if *off == 0 {
+                    break;
+                }
+                c.push(*off as u8);
+                c.push((*off >> 8) as u8);
+                if m >= 15 {
+                    ext(&mut c, m - 15);
+                }
+            }
+            c
+        }
+
+        fn data(n: usize, seed: u64, kind: usize) -> Vec<u8> {
+            let mut s = seed;
+            let mut d = Vec::with_capacity(n);
+            while d.len() < n {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let r = (s >> 33) as usize;
+                match kind {
+                    0 => d.push((r % 7) as u8),
+                    1 => d.extend_from_slice(&b"abcdefgh the quick brown fox 0123456789"[..1 + r % 30]),
+                    2 => d.push((r >> 3) as u8),
+                    _ => {
+                        if r % 5 == 0 && d.len() > 100 {
+                            let st = d.len() - 1 - r % 90;
+                            for k in 0..(4 + r % 40) {
+                                d.push(d[st + k]);
+                            }
+                        } else {
+                            d.push(r as u8);
+                        }
+                    }
+                }
+            }
+            d.truncate(n);
+            d
+        }
+
+        #[test]
+        fn same_as_packing_again() {
+            let mut checked = 0;
+            for &n in &[0usize, 5, 12, 13, 14, 20, 100, 1000, 65546, 65547, 70000, 131072] {
+                for kind in 0..4 {
+                    for seed in 0..3u64 {
+                        let d = data(n, seed + 1, kind);
+                        let mut c = Vec::new();
+                        lz4_encode(&d, &mut c);
+                        assert!(lz4_packs_back(&d, &c), "n {n} kind {kind}");
+                        if n < 13 {
+                            continue;
+                        }
+                        // other streams that decode to the same bytes
+                        let seqs = parse(&c);
+                        let mut alts: Vec<Vec<(Vec<u8>, usize, usize)>> = Vec::new();
+                        for k in (0..seqs.len().saturating_sub(1)).step_by((seqs.len() / 8).max(1)) {
+                            // a match one byte shorter, the byte as a literal of the next sequence
+                            if seqs[k].2 > 4 {
+                                let mut a = seqs.clone();
+                                let pos: usize = a[..=k].iter().map(|q| q.0.len() + q.2).sum::<usize>() - 1;
+                                a[k].2 -= 1;
+                                a[k + 1].0.insert(0, d[pos]);
+                                alts.push(a);
+                            }
+                            // the match as literals, merged into the next sequence
+                            let mut a = seqs.clone();
+                            let st: usize = a[..k].iter().map(|q| q.0.len() + q.2).sum::<usize>() + a[k].0.len();
+                            let mut lits = a[k].0.clone();
+                            lits.extend_from_slice(&d[st..st + a[k].2]);
+                            lits.extend_from_slice(&a[k + 1].0);
+                            a[k + 1].0 = lits;
+                            a.remove(k);
+                            alts.push(a);
+                        }
+                        for a in alts {
+                            let c2 = write(&a);
+                            let mut back = vec![0u8; n];
+                            assert!(lz4_decode(&c2, &mut back) && back == d, "bad alternative");
+                            assert_eq!(lz4_packs_back(&d, &c2), c2 == c);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert!(checked > 100);
+        }
     }
 }

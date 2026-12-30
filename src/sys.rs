@@ -675,3 +675,1098 @@ fn umask() -> u32 {
         m & 0o777
     })
 }
+
+pub(crate) mod par {
+    //! Minimal scoped thread pool helpers (std only).
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+
+    /// Starts a named thread. The closure is boxed: std's spawn code is then compiled once
+    /// per result type, not once per closure.
+    pub fn spawn<R: Send + 'static>(name: &str, f: impl FnOnce() -> R + Send + 'static) -> std::io::Result<std::thread::JoinHandle<R>> {
+        spawn_boxed(name, Box::new(f))
+    }
+
+    fn spawn_boxed<R: Send + 'static>(name: &str, f: Box<dyn FnOnce() -> R + Send>) -> std::io::Result<std::thread::JoinHandle<R>> {
+        std::thread::Builder::new().name(name.into()).spawn(f)
+    }
+
+    /// A thread that must start (nzip cannot go on without it).
+    pub fn started<H>(h: std::io::Result<H>) -> H {
+        // (Display, not `expect`: that would compile in io::Error's Debug printing)
+        h.unwrap_or_else(|e| panic!("cannot start a thread: {e}"))
+    }
+
+    /// `spawn` in a scope; the thread must start.
+    pub fn spawn_in<'s, 'e, R: Send + 's>(sc: &'s std::thread::Scope<'s, 'e>, name: &str, f: impl FnOnce() -> R + Send + 's) -> std::thread::ScopedJoinHandle<'s, R> {
+        spawn_in_boxed(sc, name, Box::new(f))
+    }
+
+    fn spawn_in_boxed<'s, 'e, R: Send + 's>(sc: &'s std::thread::Scope<'s, 'e>, name: &str, f: Box<dyn FnOnce() -> R + Send + 's>) -> std::thread::ScopedJoinHandle<'s, R> {
+        started(std::thread::Builder::new().name(name.into()).spawn_scoped(sc, f))
+    }
+
+    /// A channel between threads: like std's mpsc, but one small type (std's has three kinds
+    /// inside, each compiled again for every message type). Up to `cap` messages wait; a send
+    /// beyond that waits for room. Either side's error means the other side is gone.
+    pub fn channel<T>(cap: usize) -> (Tx<T>, Rx<T>) {
+        let c = std::sync::Arc::new(Chan {
+            q: Mutex::new(ChanQ { items: std::collections::VecDeque::new(), senders: 1, open: true }),
+            filled: std::sync::Condvar::new(),
+            room: std::sync::Condvar::new(),
+            cap: cap.max(1),
+        });
+        (Tx(c.clone()), Rx(c))
+    }
+
+    struct Chan<T> {
+        q: Mutex<ChanQ<T>>,
+        /// receivers wait here for a message, senders for room (each wakes one thread)
+        filled: std::sync::Condvar,
+        room: std::sync::Condvar,
+        cap: usize,
+    }
+
+    struct ChanQ<T> {
+        items: std::collections::VecDeque<T>,
+        senders: usize,
+        /// the receiver is still there
+        open: bool,
+    }
+
+    pub struct Tx<T>(std::sync::Arc<Chan<T>>);
+    pub struct Rx<T>(std::sync::Arc<Chan<T>>);
+
+    impl<T> Tx<T> {
+        /// Hands `v` over (waiting for room); the message back if the receiver is gone.
+        pub fn send(&self, v: T) -> Result<(), T> {
+            let mut q = self.0.q.lock().unwrap();
+            while q.open && q.items.len() >= self.0.cap {
+                q = self.0.room.wait(q).unwrap();
+            }
+            if !q.open {
+                return Err(v);
+            }
+            q.items.push_back(v);
+            drop(q);
+            self.0.filled.notify_one();
+            Ok(())
+        }
+    }
+
+    impl<T> Clone for Tx<T> {
+        fn clone(&self) -> Tx<T> {
+            self.0.q.lock().unwrap().senders += 1;
+            Tx(self.0.clone())
+        }
+    }
+
+    impl<T> Drop for Tx<T> {
+        fn drop(&mut self) {
+            let last = {
+                let mut q = self.0.q.lock().unwrap();
+                q.senders -= 1;
+                q.senders == 0
+            };
+            if last {
+                // every waiting receiver sees the end
+                self.0.filled.notify_all();
+            }
+        }
+    }
+
+    impl<T> Rx<T> {
+        /// The next message, waiting for one; Err once it is empty and every sender is gone.
+        /// (Several threads may share one receiver.)
+        pub fn recv(&self) -> Result<T, ()> {
+            let mut q = self.0.q.lock().unwrap();
+            loop {
+                if let Some(v) = q.items.pop_front() {
+                    drop(q);
+                    self.0.room.notify_one();
+                    return Ok(v);
+                }
+                if q.senders == 0 {
+                    return Err(());
+                }
+                q = self.0.filled.wait(q).unwrap();
+            }
+        }
+    }
+
+    impl<T> Drop for Rx<T> {
+        fn drop(&mut self) {
+            let left = {
+                let mut q = self.0.q.lock().unwrap();
+                q.open = false;
+                // what is left goes with the last side
+                std::mem::take(&mut q.items)
+            };
+            drop(left);
+            self.0.room.notify_all();
+        }
+    }
+
+    impl<T> Iterator for Rx<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.recv().ok()
+        }
+    }
+
+    /// CPU tokens: at most `limit` threads do work at once, across all nested `map` calls.
+    /// The calling thread of a `map` always works (it already holds a token: the main thread's
+    /// own, or the one it took as a helper); helpers take a token per item and give it back
+    /// after, so nested maps share the cores and none can deadlock.
+    /// Unlimited until `set_threads` (half of isize::MAX, so tokens handed back never overflow).
+    static FREE: AtomicIsize = AtomicIsize::new(isize::MAX / 2);
+
+    /// Caps the number of threads working at once (the main thread counts as one).
+    pub fn set_threads(n: usize) {
+        FREE.store(n.max(1) as isize - 1, Ordering::SeqCst);
+    }
+
+    /// Urgent work (planning, which every block waits on) takes freed tokens first: others
+    /// leave as many free as urgent threads wait for.
+    static URGENT: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static URG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn urgent_if<R>(u: bool, f: impl FnOnce() -> R) -> R {
+        if u { urgent(f) } else { f() }
+    }
+
+    /// Runs `f` as urgent work: its maps' helpers get tokens before other threads.
+    pub fn urgent<R>(f: impl FnOnce() -> R) -> R {
+        let was = URG.with(|u| u.replace(true));
+        let r = f();
+        URG.with(|u| u.set(was));
+        r
+    }
+
+    fn is_urgent() -> bool {
+        URG.with(|u| u.get())
+    }
+
+    fn take() -> bool {
+        let keep = if is_urgent() { 0 } else { URGENT.load(Ordering::Acquire) as isize };
+        let mut f = FREE.load(Ordering::Relaxed);
+        while f > keep {
+            match FREE.compare_exchange_weak(f, f - 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(v) => f = v,
+            }
+        }
+        false
+    }
+
+    fn give() {
+        FREE.fetch_add(1, Ordering::Release);
+        if WAITERS.load(Ordering::Acquire) > 0 {
+            let _g = WAIT.lock().unwrap();
+            // an urgent waiter may be any of them
+            if URGENT.load(Ordering::Acquire) > 0 {
+                WAKE.notify_all();
+            } else {
+                WAKE.notify_one();
+            }
+        }
+    }
+
+    /// Threads waiting for a token sleep here until one is handed back (polling with short
+    /// sleeps cost a fifth of the CPU once blocks were split among many helpers).
+    static WAITERS: AtomicUsize = AtomicUsize::new(0);
+    static WAIT: Mutex<()> = Mutex::new(());
+    static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+    /// Takes a token, waiting for one, unless `gone()` first says the wait is pointless
+    /// (then false).
+    fn take_or(gone: impl Fn() -> bool) -> bool {
+        for _ in 0..64 {
+            if take() {
+                return true;
+            }
+            if gone() {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        let urg = is_urgent();
+        loop {
+            WAITERS.fetch_add(1, Ordering::AcqRel);
+            if urg {
+                URGENT.fetch_add(1, Ordering::AcqRel);
+            }
+            let g = WAIT.lock().unwrap();
+            // checked under the lock: a token handed back after this notifies (give locks)
+            let got = take();
+            if !got && !gone() {
+                drop(WAKE.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap());
+            } else {
+                drop(g);
+            }
+            WAITERS.fetch_sub(1, Ordering::AcqRel);
+            if urg {
+                URGENT.fetch_sub(1, Ordering::AcqRel);
+            }
+            if got || take() {
+                return true;
+            }
+            if gone() {
+                // a wake-up meant for a thread that still wants one
+                if FREE.load(Ordering::Relaxed) > 0 && WAITERS.load(Ordering::Acquire) > 0 {
+                    let _g = WAIT.lock().unwrap();
+                    WAKE.notify_one();
+                }
+                return false;
+            }
+        }
+    }
+
+    /// Wakes every waiting thread, to look again whether its work is gone.
+    fn wake_all() {
+        if WAITERS.load(Ordering::Acquire) > 0 {
+            let _g = WAIT.lock().unwrap();
+            WAKE.notify_all();
+        }
+    }
+
+    thread_local! {
+        /// Whether this thread holds a CPU token (threads start holding one, except decode
+        /// pipeline workers, which only take one for actual work).
+        static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    fn held() -> bool {
+        HELD.with(|h| h.get())
+    }
+
+    fn set_held(v: bool) {
+        HELD.with(|h| h.set(v));
+    }
+
+    /// Waits for a free CPU token and takes it.
+    fn wait_token() {
+        take_or(|| false);
+    }
+
+    /// Runs `f`, which waits on other threads: a CPU token the caller holds (`holding`) is
+    /// free meanwhile, and taken back after.
+    pub fn waiting<R>(holding: bool, f: impl FnOnce() -> R) -> R {
+        if !holding {
+            return f();
+        }
+        give();
+        let r = f();
+        wait_token();
+        r
+    }
+
+    /// Runs `f` holding a CPU token, taking one first if this thread has none.
+    pub fn with_token<R>(f: impl FnOnce() -> R) -> R {
+        if held() {
+            return f();
+        }
+        wait_token();
+        set_held(true);
+        let r = f();
+        set_held(false);
+        give();
+        r
+    }
+
+    /// Runs item indices from `next` until none are left; helpers hold a token per item.
+    fn drain(next: &AtomicUsize, n: usize, helper: bool, mut work: impl FnMut(usize)) {
+        loop {
+            // wait for a free core, unless the work is gone
+            if helper && !take_or(|| next.load(Ordering::Relaxed) >= n) {
+                return;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i < n {
+                work(i);
+            }
+            if helper {
+                give();
+            }
+            if i >= n {
+                return;
+            }
+        }
+    }
+
+    /// Helper threads that stay: `map` used to spawn their helpers on every
+    /// call, hundreds of short-lived threads per GB, each faulting in a fresh stack and buffers
+    /// (and unmapping them again) while the other threads waited on the same memory map.
+    mod pool {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        /// A helper's work: `run(true)`, then a count down of `left`, the caller's helpers not
+        /// yet finished (the caller waits for zero before its stack frame goes away).
+        struct Task {
+            run: *const (dyn Fn(bool) + Sync),
+            left: *const Left,
+        }
+        // safety: the pointees are Sync and outlive the task (see `Helpers::join`)
+        unsafe impl Send for Task {}
+
+        pub struct Left {
+            n: AtomicUsize,
+            caller: std::thread::Thread,
+        }
+
+        struct Queue {
+            tasks: VecDeque<Task>,
+            idle: usize,
+        }
+
+        static Q: Mutex<Queue> = Mutex::new(Queue { tasks: VecDeque::new(), idle: 0 });
+        static CV: Condvar = Condvar::new();
+
+        fn worker() {
+            let mut q = Q.lock().unwrap();
+            loop {
+                if let Some(t) = q.tasks.pop_front() {
+                    drop(q);
+                    // counts the helper done even if the work panics (tests unwind), so the
+                    // caller never waits forever
+                    struct Done(*const Left);
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            // safety: the caller waits in `join` until `left` reaches zero
+                            let left = unsafe { &*self.0 };
+                            let caller = left.caller.clone();
+                            if left.n.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                caller.unpark();
+                            }
+                        }
+                    }
+                    let _done = Done(t.left);
+                    // safety: as above, the work outlives this call
+                    unsafe { (*t.run)(true) };
+                    drop(_done);
+                    q = Q.lock().unwrap();
+                } else {
+                    q.idle += 1;
+                    q = CV.wait(q).unwrap();
+                    q.idle -= 1;
+                }
+            }
+        }
+
+        /// Helpers of one call, joined before the borrowed work goes away.
+        pub struct Helpers {
+            left: Box<Left>,
+        }
+
+        impl Helpers {
+            /// Queues `k` helpers running `run(true)` (more threads are started when too few
+            /// are idle).
+            pub fn start(run: &(dyn Fn(bool) + Sync), k: usize) -> Helpers {
+                let left = Box::new(Left { n: AtomicUsize::new(k), caller: std::thread::current() });
+                // safety: erasing the lifetime; `join` (also run on drop) outlives every use
+                let run: *const (dyn Fn(bool) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(bool) + Sync), &'static (dyn Fn(bool) + Sync)>(run) };
+                let mut q = Q.lock().unwrap();
+                for _ in 0..k {
+                    q.tasks.push_back(Task { run, left: &*left });
+                }
+                let spawn = q.tasks.len().saturating_sub(q.idle);
+                let idle = q.idle;
+                drop(q);
+                for _ in 0..spawn {
+                    let _ = super::spawn("nz-pool", worker);
+                }
+                // one idle thread per task (waking them all made them queue on the lock)
+                for _ in 0..k.min(idle) {
+                    CV.notify_one();
+                }
+                Helpers { left }
+            }
+
+            /// Waits for the helpers; those not started yet are taken back (the caller only
+            /// joins once the work is all handed out, so they would find none).
+            pub fn join(&mut self) {
+                let me: *const Left = &*self.left;
+                let mut q = Q.lock().unwrap();
+                let before = q.tasks.len();
+                q.tasks.retain(|t| !std::ptr::eq(t.left, me));
+                let gone = before - q.tasks.len();
+                drop(q);
+                if gone > 0 {
+                    self.left.n.fetch_sub(gone, Ordering::AcqRel);
+                }
+                // helpers still waiting for a core: their work is all handed out
+                if self.left.n.load(Ordering::Acquire) > 0 {
+                    super::wake_all();
+                }
+                while self.left.n.load(Ordering::Acquire) > 0 {
+                    std::thread::park();
+                }
+            }
+        }
+
+        impl Drop for Helpers {
+            fn drop(&mut self) {
+                self.join();
+            }
+        }
+    }
+
+    /// Run `f` over `items` on up to `threads` threads; results in input order.
+    pub fn map<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+        with_token(|| map_held(items, threads, f))
+    }
+
+    /// `map` without CPU tokens: for short work a writer waits on (packing bundle blocks again
+    /// on extraction), which would otherwise queue behind the decoders holding every token
+    /// while they wait on that writer.
+    pub fn map_free<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+        let n = items.len();
+        if threads <= 1 || n <= 1 {
+            return items.iter().map(f).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let mut out: Vec<Option<U>> = (0..n).map(|_| None).collect();
+        let slots: Vec<Mutex<&mut Option<U>>> = out.iter_mut().map(Mutex::new).collect();
+        let run = |_helper: bool| drain(&next, n, false, |i| **slots[i].lock().unwrap() = Some(f(&items[i])));
+        {
+            let mut h = pool::Helpers::start(&run, threads.min(n) - 1);
+            run(false);
+            h.join();
+        }
+        drop(slots);
+        out.into_iter().map(|o| o.unwrap()).collect()
+    }
+
+    fn map_held<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+        let n = items.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if threads <= 1 || n == 1 {
+            return items.iter().map(f).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let fin = AtomicUsize::new(0);
+        let mut out: Vec<Option<U>> = (0..n).map(|_| None).collect();
+        let slots: Vec<Mutex<&mut Option<U>>> = out.iter_mut().map(Mutex::new).collect();
+        let urg = is_urgent();
+        let run = |helper: bool| {
+            urgent_if(urg, || {
+                drain(&next, n, helper, |i| {
+                    **slots[i].lock().unwrap() = Some(f(&items[i]));
+                    fin.fetch_add(1, Ordering::Release);
+                })
+            })
+        };
+        let mut lent = false;
+        {
+            let mut h = pool::Helpers::start(&run, threads.min(n) - 1);
+            run(false);
+            // helpers still busy: lend this core while waiting for them
+            if fin.load(Ordering::Acquire) < n {
+                give();
+                set_held(false);
+                lent = true;
+            }
+            h.join();
+        }
+        if lent {
+            wait_token();
+            set_held(true);
+        }
+        drop(slots);
+        out.into_iter().map(|o| o.unwrap()).collect()
+    }
+
+    /// Runs `f(index, chunk)` over mutable chunks, for work that waits (reads) rather than
+    /// computes: up to `threads` at once,
+    /// on the parked helper threads, with no CPU tokens (so packing holding every core never
+    /// leaves the disk with one read at a time).
+    pub fn for_chunks_io<T: Send>(chunks: Vec<&mut [T]>, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+        let work: Vec<Mutex<Option<&mut [T]>>> = chunks.into_iter().map(|c| Mutex::new(Some(c))).collect();
+        let next = AtomicUsize::new(0);
+        let n = work.len();
+        let run = |_helper: bool| drain(&next, n, false, |i| f(i, work[i].lock().unwrap().take().unwrap()));
+        let mut h = pool::Helpers::start(&run, threads.clamp(1, n.max(1)) - 1);
+        run(false);
+        h.join();
+    }
+
+    /// Ordered pipeline: `next` yields jobs (None = no more); up to `workers` jobs run at
+    /// once, each on a worker thread holding a CPU token; `done` gets the results in job
+    /// order. A finished job waits for earlier ones only while fewer than `ahead` results are
+    /// parked, so one slow job never idles the other workers the way a batch barrier does.
+    /// The calling thread only reads and writes, so it lends its token to the workers.
+    pub fn pipeline<J: Send, R: Send>(
+        workers: usize,
+        ahead: usize,
+        tokens: bool,
+        mut next: impl FnMut() -> std::io::Result<Option<J>>,
+        work: impl Fn(J) -> R + Sync,
+        mut done: impl FnMut(R) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let workers = workers.max(1);
+        let (job_tx, job_rx) = channel::<(usize, J)>(usize::MAX);
+        let (res_tx, res_rx) = channel::<(usize, R)>(usize::MAX);
+        give();
+        let r = std::thread::scope(|s| {
+            for _ in 0..workers {
+                let res_tx = res_tx.clone();
+                let (job_rx, work) = (&job_rx, &work);
+                spawn_in(s, "nz-work", move || {
+                    loop {
+                        let job = job_rx.recv();
+                        let Ok((i, j)) = job else { break };
+                        // without `tokens`, a job starts at once and takes a token only for
+                        // the work inside it (decoding: every block's pieces get queued early)
+                        let r = if tokens {
+                            wait_token();
+                            let r = work(j);
+                            give();
+                            r
+                        } else {
+                            set_held(false);
+                            work(j)
+                        };
+                        if res_tx.send((i, r)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(res_tx);
+            let mut sent = 0usize;
+            let mut out = 0usize;
+            // results in order from `out` on (None: not in yet), and how many are in
+            let mut parked: std::collections::VecDeque<Option<R>> = std::collections::VecDeque::new();
+            let mut in_park = 0usize;
+            let mut eof = false;
+            let res = (|| -> std::io::Result<()> {
+                loop {
+                    while !eof && sent - out - in_park < workers && in_park < ahead {
+                        match next()? {
+                            Some(j) => {
+                                job_tx.send((sent, j)).map_err(|_| std::io::Error::other("worker gone"))?;
+                                sent += 1;
+                            }
+                            None => eof = true,
+                        }
+                    }
+                    if out == sent {
+                        return Ok(());
+                    }
+                    let (i, r) = res_rx.recv().map_err(|_| std::io::Error::other("worker gone"))?;
+                    if parked.len() <= i - out {
+                        parked.resize_with(i - out + 1, || None);
+                    }
+                    parked[i - out] = Some(r);
+                    in_park += 1;
+                    while let Some(Some(_)) = parked.front() {
+                        let r = parked.pop_front().flatten().unwrap();
+                        in_park -= 1;
+                        out += 1;
+                        done(r)?;
+                    }
+                }
+            })();
+            drop(job_tx);
+            res
+        });
+        // take the caller's token back
+        while !take() {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        r
+    }
+}
+
+pub(crate) mod pool {
+    //! Reused byte buffers for decoding. Every block used to get fresh memory and give it back
+    //! after: the kernel then zeroed and mapped new pages and unmapped old ones while all decode
+    //! threads waited on the same memory map, so more threads only meant more waiting.
+
+    use std::sync::{Arc, Mutex};
+
+    /// Spare buffers for reuse: fresh memory is zeroed and mapped page by page by the kernel.
+    pub struct Pool {
+        free: Mutex<Vec<Vec<u8>>>,
+        /// most kept, and the smallest worth keeping
+        keep: usize,
+        min: usize,
+    }
+
+    impl Pool {
+        pub const fn new(keep: usize, min: usize) -> Pool {
+            Pool { free: Mutex::new(Vec::new()), keep, min }
+        }
+
+        /// The smallest kept buffer with room for `cap` bytes (its old bytes still in it).
+        pub fn take_fit(&self, cap: usize) -> Option<Vec<u8>> {
+            if cap < self.min {
+                return None;
+            }
+            let mut f = self.free.lock().unwrap();
+            let best = f.iter().enumerate().filter(|(_, v)| v.capacity() >= cap).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
+            best.map(|i| f.swap_remove(i))
+        }
+
+        pub fn give(&self, v: Vec<u8>) {
+            if v.capacity() >= self.min {
+                let mut f = self.free.lock().unwrap();
+                if f.len() < self.keep {
+                    f.push(v);
+                }
+            }
+        }
+    }
+
+    /// Decode buffers: up to 256, of 64 KB or more.
+    static FREE: Pool = Pool::new(256, 64 << 10);
+
+    /// An empty buffer with room for at least `cap` bytes (the smallest kept one that fits).
+    pub fn take(cap: usize) -> Vec<u8> {
+        match FREE.take_fit(cap) {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(cap),
+        }
+    }
+
+    /// Hands a buffer back for reuse.
+    pub fn give(v: Vec<u8>) {
+        FREE.give(v);
+    }
+
+    /// A shared decoded buffer that goes back to the pool when its last user drops it.
+    pub struct Buf(Vec<u8>);
+
+    impl Buf {
+        pub fn new(v: Vec<u8>) -> Arc<Buf> {
+            Arc::new(Buf(v))
+        }
+    }
+
+    impl std::ops::Deref for Buf {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Buf {
+        fn drop(&mut self) {
+            give(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+#[cfg(feature = "tune")]
+pub(crate) mod prof {
+    //! Dev-only sampling profiler (tune builds, NZ_PROF=<file>): about every 1 ms each running
+    //! thread gets SIGPROF, which records the interrupted instruction address; `dump` writes them as offsets into
+    //! the binary, one per line, for `addr2line -f -i -C -e <binary>`.
+
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const CAP: usize = 1 << 22;
+    static SAMPLES: [AtomicU64; CAP] = [const { AtomicU64::new(0) }; CAP];
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct SigAction {
+        handler: usize,
+        mask: [u64; 16],
+        flags: i32,
+        restorer: usize,
+    }
+
+    unsafe extern "C" {
+        fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    }
+
+    extern "C" fn on_prof(_sig: i32, _info: *mut u8, ctx: *mut u8) {
+        // x86_64 Linux ucontext_t: uc_mcontext.gregs starts at byte 40, RIP is gregs[16]
+        let rip = unsafe { *(ctx.add(40 + 16 * 8) as *const u64) };
+        // and the word at the stack top: the caller's return address inside a leaf function
+        // (memcpy, a syscall wrapper), which is where libc time comes from
+        let rsp = unsafe { *(ctx.add(40 + 15 * 8) as *const u64) };
+        let (lo, hi) = (TEXT.0.load(Ordering::Relaxed), TEXT.1.load(Ordering::Relaxed));
+        let mut ret = [0u64; 3];
+        let mut j = 0;
+        for k in 0..512 {
+            let w = unsafe { *((rsp as *const u64).add(k)) };
+            if (lo..hi).contains(&w) {
+                ret[j] = w;
+                j += 1;
+                if j == 3 {
+                    break;
+                }
+            }
+        }
+        let i = N.fetch_add(4, Ordering::Relaxed);
+        if i + 3 < CAP {
+            SAMPLES[i].store(rip, Ordering::Relaxed);
+            for (k, &r) in ret.iter().enumerate() {
+                SAMPLES[i + 1 + k].store(r, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The binary's code: [start, end) of its executable mapping.
+    static TEXT: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+    pub fn start() {
+        if crate::sys::dev_var("NZ_PROF").is_none() {
+            return;
+        }
+        let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        if let Some(l) = maps.lines().find(|l| l.contains(" r-xp ") && l.ends_with(exe.to_str().unwrap_or("?"))) {
+            let r = l.split(' ').next().unwrap_or("");
+            if let Some((x, y)) = r.split_once('-') {
+                TEXT.0.store(u64::from_str_radix(x, 16).unwrap_or(0), Ordering::Relaxed);
+                TEXT.1.store(u64::from_str_radix(y, 16).unwrap_or(0), Ordering::Relaxed);
+            }
+        }
+        let a = SigAction { handler: on_prof as *const () as usize, mask: [0; 16], flags: 4 | 0x1000_0000, restorer: 0 };
+        unsafe {
+            sigaction(27, &a, std::ptr::null_mut());
+        }
+        // a process-wide timer signal lands on one thread (mostly the waiting main thread): a
+        // sampler thread signals every running thread itself, about every millisecond
+        std::thread::spawn(|| {
+            unsafe extern "C" {
+                fn getpid() -> i32;
+                fn gettid() -> i32;
+                fn syscall(n: i64, ...) -> i64;
+            }
+            let (pid, me) = unsafe { (getpid(), gettid()) };
+            loop {
+                if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+                    for e in rd.flatten() {
+                        let Some(tid) = e.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) else { continue };
+                        if tid == me {
+                            continue;
+                        }
+                        let st = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap_or_default();
+                        if st.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('R')) {
+                            unsafe { syscall(234, pid as i64, tid as i64, 27i64) }; // tgkill
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_micros(1000));
+            }
+        });
+    }
+
+    pub fn dump() {
+        let Some(path) = crate::sys::dev_var("NZ_PROF") else { return };
+        // load address of the binary: first mapping of our own executable
+        let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let base = maps
+            .lines()
+            .find(|l| l.ends_with(exe.to_str().unwrap_or("?")))
+            .and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
+            .unwrap_or(0);
+        let n = N.load(Ordering::Relaxed).min(CAP);
+        let mut s = String::with_capacity(n * 10);
+        s.push_str(&format!("#dump {:x} {:x}\n", dump as *const () as usize, base));
+        for v in SAMPLES.iter().take(n) {
+            let r = v.load(Ordering::Relaxed);
+            s.push_str(&format!("{:x}\n", r.wrapping_sub(base)));
+        }
+        let _ = std::fs::write(&path, s);
+        let _ = std::fs::write(format!("{path}.maps"), &maps);
+    }
+}
+
+pub(crate) mod codec {
+    //! Small shared helpers: entropy estimate, CRC-32.
+
+    /// Order-0 entropy in bits per byte, scaled by 1000 (8000 = random).
+    pub fn entropy_milli(data: &[u8]) -> u32 {
+        if data.is_empty() {
+            return 0;
+        }
+        // four tables: a run of one byte value would wait on its own count every byte
+        let mut t = [[0u32; 256]; 4];
+        let mut w = data.chunks_exact(4);
+        for c in &mut w {
+            t[0][c[0] as usize] += 1;
+            t[1][c[1] as usize] += 1;
+            t[2][c[2] as usize] += 1;
+            t[3][c[3] as usize] += 1;
+        }
+        for &b in w.remainder() {
+            t[0][b as usize] += 1;
+        }
+        let h: [u32; 256] = std::array::from_fn(|i| t[0][i] + t[1][i] + t[2][i] + t[3][i]);
+        // integer log2 approximation in 1/1024 units, deterministic
+        let n = data.len() as u64;
+        let mut bits: u64 = 0;
+        for &c in h.iter() {
+            if c > 0 {
+                bits += c as u64 * (log2_fixed(n) - log2_fixed(c as u64));
+            }
+        }
+        (bits * 1000 / 1024 / n) as u32
+    }
+
+    /// log2(x) * 1024, integer.
+    fn log2_fixed(x: u64) -> u64 {
+        let e = 63 - x.leading_zeros() as u64;
+        // linear interpolation of the mantissa is accurate to ~0.09 bits, enough for a heuristic
+        let frac = if e >= 10 { (x >> (e - 10)) & 1023 } else { (x << (10 - e)) & 1023 };
+        e * 1024 + frac
+    }
+
+    /// Little-endian reads for hot loops (LZ parsing, LZ4), where the caller keeps the bytes
+    /// inside `s`: positions with 4 (8) bytes after them. Checked only in debug builds.
+    #[inline(always)]
+    pub fn rd32(s: &[u8], i: usize) -> u32 {
+        debug_assert!(i + 4 <= s.len());
+        // safety: the caller keeps i + 4 <= s.len()
+        unsafe { (s.as_ptr().add(i) as *const u32).read_unaligned() }.to_le()
+    }
+
+    #[inline(always)]
+    pub fn rd64(s: &[u8], i: usize) -> u64 {
+        debug_assert!(i + 8 <= s.len());
+        // safety: the caller keeps i + 8 <= s.len()
+        unsafe { (s.as_ptr().add(i) as *const u64).read_unaligned() }.to_le()
+    }
+
+    // ---------------------------------------------------------------- CRC-32 (slicing by 8)
+
+    static CRC: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
+
+    fn crc_tables() -> &'static [[u32; 256]; 8] {
+        CRC.get_or_init(|| {
+            let mut t = [[0u32; 256]; 8];
+            for i in 0..256u32 {
+                let mut c = i;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+                t[0][i as usize] = c;
+            }
+            for i in 0..256 {
+                for k in 1..8 {
+                    let p = t[k - 1][i];
+                    t[k][i] = (p >> 8) ^ t[0][(p & 0xff) as usize];
+                }
+            }
+            t
+        })
+    }
+
+    pub fn crc32(data: &[u8]) -> u32 {
+        !crc_update(!0, data)
+    }
+
+    /// Runs the CRC register `c` over `data`: carry-less multiply folding where the CPU
+    /// has it (many times faster), else slicing by 8. Both give the same value.
+    fn crc_update(c: u32, data: &[u8]) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if data.len() >= 128 && has_clmul() {
+            return unsafe { crc_clmul(c, data) };
+        }
+        crc_sw(c, data)
+    }
+
+    fn crc_sw(mut c: u32, data: &[u8]) -> u32 {
+        let t = crc_tables();
+        let mut chunks = data.chunks_exact(8);
+        for ch in &mut chunks {
+            let a = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
+            let b = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+            c = t[7][(a & 0xff) as usize]
+                ^ t[6][((a >> 8) & 0xff) as usize]
+                ^ t[5][((a >> 16) & 0xff) as usize]
+                ^ t[4][(a >> 24) as usize]
+                ^ t[3][(b & 0xff) as usize]
+                ^ t[2][((b >> 8) & 0xff) as usize]
+                ^ t[1][((b >> 16) & 0xff) as usize]
+                ^ t[0][(b >> 24) as usize];
+        }
+        for &b in chunks.remainder() {
+            c = t[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+        }
+        c
+    }
+
+    /// Carry-less multiply CRC available (x86-64 with PCLMULQDQ).
+    pub fn has_clmul() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *H.get_or_init(|| std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("sse4.1"))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// CRC-32 by folding 128-bit lanes with carry-less multiplies (Intel's "Fast CRC
+    /// Computation for Generic Polynomials Using PCLMULQDQ", bit-reflected form), then a
+    /// Barrett reduction; the tail (< 16 bytes) goes through `crc_sw`. Needs >= 64 bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+    unsafe fn crc_clmul(c: u32, mut data: &[u8]) -> u32 {
+        use std::arch::x86_64::*;
+        const K1: i64 = 0x1_5444_2bd4;
+        const K2: i64 = 0x1_c6e4_1596;
+        const K3: i64 = 0x1_7519_97d0;
+        const K4: i64 = 0x0_ccaa_009e;
+        const K5: i64 = 0x1_63cd_6124;
+        const P: i64 = 0x1_DB71_0641;
+        const U: i64 = 0x1_F701_1641;
+        #[inline(always)]
+        unsafe fn get(d: &mut &[u8]) -> __m128i {
+            let r = unsafe { _mm_loadu_si128(d.as_ptr() as *const __m128i) };
+            *d = &d[16..];
+            r
+        }
+        #[inline(always)]
+        unsafe fn fold(a: __m128i, b: __m128i, k: __m128i) -> __m128i {
+            unsafe { _mm_xor_si128(_mm_xor_si128(b, _mm_clmulepi64_si128(a, k, 0x00)), _mm_clmulepi64_si128(a, k, 0x11)) }
+        }
+        unsafe {
+            let mut x3 = get(&mut data);
+            let mut x2 = get(&mut data);
+            let mut x1 = get(&mut data);
+            let mut x0 = get(&mut data);
+            x3 = _mm_xor_si128(x3, _mm_cvtsi32_si128(c as i32));
+            let k12 = _mm_set_epi64x(K2, K1);
+            while data.len() >= 64 {
+                x3 = fold(x3, get(&mut data), k12);
+                x2 = fold(x2, get(&mut data), k12);
+                x1 = fold(x1, get(&mut data), k12);
+                x0 = fold(x0, get(&mut data), k12);
+            }
+            let k34 = _mm_set_epi64x(K4, K3);
+            let mut x = fold(x3, x2, k34);
+            x = fold(x, x1, k34);
+            x = fold(x, x0, k34);
+            while data.len() >= 16 {
+                x = fold(x, get(&mut data), k34);
+            }
+            // 128 -> 64 bits
+            let lo32 = _mm_set_epi32(0, 0, 0, !0);
+            let x = _mm_xor_si128(_mm_clmulepi64_si128(x, k34, 0x10), _mm_srli_si128(x, 8));
+            let x = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x, lo32), _mm_set_epi64x(0, K5), 0x00), _mm_srli_si128(x, 4));
+            // Barrett reduction 64 -> 32 bits
+            let pu = _mm_set_epi64x(U, P);
+            let t1 = _mm_clmulepi64_si128(_mm_and_si128(x, lo32), pu, 0x10);
+            let t2 = _mm_clmulepi64_si128(_mm_and_si128(t1, lo32), pu, 0x00);
+            let r = _mm_extract_epi32(_mm_xor_si128(x, t2), 1) as u32;
+            crc_sw(r, data)
+        }
+    }
+
+    /// CRC-32 of A||B from crc(A), crc(B) and len(B) (zlib's crc32_combine: multiply by
+    /// x^(8*len_b) in GF(2), by repeated squaring of the "one zero byte" operator).
+    pub fn crc32_combine(crc_a: u32, crc_b: u32, len_b: u64) -> u32 {
+        fn times(m: &[u32; 32], mut v: u32) -> u32 {
+            let mut s = 0;
+            let mut i = 0;
+            while v != 0 {
+                if v & 1 != 0 {
+                    s ^= m[i];
+                }
+                v >>= 1;
+                i += 1;
+            }
+            s
+        }
+        fn square(m: &[u32; 32]) -> [u32; 32] {
+            let mut r = [0u32; 32];
+            for (i, x) in r.iter_mut().enumerate() {
+                *x = times(m, m[i]);
+            }
+            r
+        }
+        if len_b == 0 {
+            return crc_a;
+        }
+        // operator for one zero bit
+        let mut odd = [0u32; 32];
+        odd[0] = 0xEDB8_8320;
+        for (i, x) in odd.iter_mut().enumerate().skip(1) {
+            *x = 1 << (i - 1);
+        }
+        let mut even = square(&odd); // 2 bits
+        odd = square(&even); // 4 bits
+        let mut c = crc_a;
+        let mut len = len_b;
+        loop {
+            even = square(&odd);
+            if len & 1 != 0 {
+                c = times(&even, c);
+            }
+            len >>= 1;
+            if len == 0 {
+                break;
+            }
+            odd = square(&even);
+            if len & 1 != 0 {
+                c = times(&odd, c);
+            }
+            len >>= 1;
+            if len == 0 {
+                break;
+            }
+        }
+        c ^ crc_b
+    }
+
+    /// CRC-32 computed over 4 MiB pieces in parallel (same value as `crc32`).
+    pub fn crc32_par(data: &[u8], threads: usize) -> u32 {
+        const PIECE: usize = 4 << 20;
+        if data.len() <= PIECE || threads <= 1 {
+            return crc32(data);
+        }
+        let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
+        let crcs = crate::par::map(&pieces, threads, |p| crc32(p));
+        let mut c = crcs[0];
+        for (p, &x) in pieces.iter().zip(&crcs).skip(1) {
+            c = crc32_combine(c, x, p.len() as u64);
+        }
+        c
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn crc_combine_matches() {
+            let v: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            assert_eq!(crc32_par(&v, 8), crc32(&v));
+            let (a, b) = v.split_at(12345);
+            assert_eq!(crc32_combine(crc32(a), crc32(b), b.len() as u64), crc32(&v));
+        }
+
+        #[test]
+        fn crc_hw_matches_table() {
+            let v: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+            for len in (0..300).chain([1000, 4095, 4096, 4097, 65_537, 100_000]) {
+                assert_eq!(!crc_update(!0, &v[..len]), !crc_sw(!0, &v[..len]), "len {len}");
+            }
+        }
+
+        #[test]
+        fn crc_known() {
+            assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        }
+
+    }
+}

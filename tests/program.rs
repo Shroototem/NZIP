@@ -125,10 +125,10 @@ fn folder_comes_back() {
     assert!(d.read("same.bin") == d.read("in/sub/same.bin"));
     d.ok(&["x", "in.nz", "-i", "sub/deep", "-o", "some"]);
     assert!(tree(&d.0.join("some")) == tree(&d.0.join("in/sub/deep")));
-    // without a command
-    d.ok(&["in", "auto.nz"]);
-    d.ok(&["auto.nz", "auto"]);
-    assert!(tree(&d.0.join("auto")) == want);
+    // without a command (and auto-appending .nz when omitted)
+    d.ok(&["in", "auto"]);
+    d.ok(&["auto.nz", "auto_out"]);
+    assert!(tree(&d.0.join("auto_out")) == want);
 }
 
 #[test]
@@ -156,7 +156,9 @@ fn errors_leave_nothing() {
     d.write("g.nz", b"not an archive");
     let before = tree(&d.0);
     d.fails(&["a", "f", "g.nz"], "exists");
-    d.fails(&["a", "-f", "f", "f"], "both the input and the output");
+    d.fails(&["a", "f", "g"], "exists");
+    d.fails(&["a", "-f", "g.nz", "g"], "both the input and the output");
+    d.fails(&["a", "-f", "g.nz", "g.nz"], "both the input and the output");
     d.fails(&["a", "missing"], "nzip:");
     d.fails(&["missing"], "no such file");
     d.fails(&["x", "g.nz"], "not an nzip archive");
