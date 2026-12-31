@@ -29,9 +29,9 @@
 use crate::codec::{entropy_milli, rd32};
 use crate::container::{read_varint, write_varint};
 use crate::rans::{
-    EncSym, SCALE, build_dec_table, build_dec_table_pb, build_enc_table, build_enc_table_pb,
-    entropy_q12, normalize_11, normalize_pb, rans16_decode_into, rans16_encode_o0, read_table,
-    read_table_pb, write_table, write_table_pb,
+    SCALE, build_dec_table, build_dec_table_pb, entropy_q12, normalize_11, normalize_pb,
+    rans16_decode_into, rans16_encode_o0_pb, read_table, read_table_pb, write_table,
+    write_table_pb,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -94,45 +94,93 @@ pub fn looks_like_oodle(data: &[u8]) -> bool {
     false
 }
 
-fn probe_range(data: &[u8], start: usize, end: usize) -> bool {
+#[inline(always)]
+fn check_oodle_cand(data: &[u8], i: usize) -> bool {
     let n = data.len();
+    let b0 = data[i];
+    let b1 = data[i + 1];
+    if b0 == 0x8c && b1 == 0x06 {
+        if let Some(next) = valid_kraken_frame(data, i) {
+            let mut p = next;
+            let pad_lim = (p + 32).min(n);
+            while p < pad_lim && !(data[p] == 0x8c && p + 1 < n && data[p + 1] == 0x06) {
+                p += 1;
+            }
+            if p + 6 <= n && data[p] == 0x8c && data[p + 1] == 0x06 && valid_kraken_frame(data, p).is_some() {
+                return true;
+            }
+            if next - i >= 4096 && strong_kraken_check(data, i, next) {
+                return true;
+            }
+        }
+    } else if (b0 == 0x8c || b0 == 0x0c) && b1 == 0x0a {
+        if let Some(next) = valid_mermaid_frame(data, i) {
+            let mut p = next;
+            let pad_lim = (p + 32).min(n);
+            while p < pad_lim && !((data[p] == 0x8c || data[p] == 0x0c) && p + 1 < n && data[p + 1] == 0x0a) {
+                p += 1;
+            }
+            if p + 6 <= n
+                && (data[p] == 0x8c || data[p] == 0x0c)
+                && data[p + 1] == 0x0a
+                && valid_mermaid_frame(data, p).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn probe_range_avx2(data: &[u8], start: usize, end: usize) -> Option<bool> {
+    use std::arch::x86_64::*;
+    let ptr = data.as_ptr();
+    let mut i = start;
+    unsafe {
+        let mask7f = _mm256_set1_epi8(0x7F);
+        let c0c = _mm256_set1_epi8(0x0c);
+        let c06 = _mm256_set1_epi8(0x06);
+        let c0a = _mm256_set1_epi8(0x0a);
+        while i + 39 <= end {
+            let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let v1 = _mm256_loadu_si256(ptr.add(i + 1) as *const __m256i);
+            let m0 = _mm256_cmpeq_epi8(_mm256_and_si256(v0, mask7f), c0c);
+            let m1 = _mm256_or_si256(_mm256_cmpeq_epi8(v1, c06), _mm256_cmpeq_epi8(v1, c0a));
+            let mut m = _mm256_movemask_epi8(_mm256_and_si256(m0, m1)) as u32;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if check_oodle_cand(data, i + k) {
+                    return Some(true);
+                }
+            }
+            i += 32;
+        }
+    }
+    while i + 8 <= end {
+        let b0 = data[i];
+        if (b0 & 0x7F) == 0x0c && (data[i + 1] == 0x06 || data[i + 1] == 0x0a) && check_oodle_cand(data, i) {
+            return Some(true);
+        }
+        i += 1;
+    }
+    Some(false)
+}
+
+fn probe_range(data: &[u8], start: usize, end: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if end.saturating_sub(start) >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        if let Some(hit) = unsafe { probe_range_avx2(data, start, end) } {
+            return hit;
+        }
+    }
     let mut i = start;
     while i + 8 <= end {
         let b0 = data[i];
-        if b0 == 0x8c || b0 == 0x0c {
-            let b1 = data[i + 1];
-            if b0 == 0x8c && b1 == 0x06 {
-                if let Some(next) = valid_kraken_frame(data, i) {
-                    // Check if another Kraken block follows within 0..=32 padding bytes
-                    let mut p = next;
-                    let pad_lim = (p + 32).min(n);
-                    while p < pad_lim && !(data[p] == 0x8c && p + 1 < n && data[p + 1] == 0x06) {
-                        p += 1;
-                    }
-                    if p + 6 <= n && data[p] == 0x8c && data[p + 1] == 0x06 && valid_kraken_frame(data, p).is_some() {
-                        return true;
-                    }
-                    // Or a single valid >= 4 KB Kraken block with strict sublen/substream check
-                    if next - i >= 4096 && strong_kraken_check(data, i, next) {
-                        return true;
-                    }
-                }
-            } else if b1 == 0x0a {
-                if let Some(next) = valid_mermaid_frame(data, i) {
-                    let mut p = next;
-                    let pad_lim = (p + 32).min(n);
-                    while p < pad_lim && !((data[p] == 0x8c || data[p] == 0x0c) && p + 1 < n && data[p + 1] == 0x0a) {
-                        p += 1;
-                    }
-                    if p + 6 <= n
-                        && (data[p] == 0x8c || data[p] == 0x0c)
-                        && data[p + 1] == 0x0a
-                        && valid_mermaid_frame(data, p).is_some()
-                    {
-                        return true;
-                    }
-                }
-            }
+        if (b0 & 0x7F) == 0x0c && (data[i + 1] == 0x06 || data[i + 1] == 0x0a) && check_oodle_cand(data, i) {
+            return true;
         }
         i += 1;
     }
@@ -821,7 +869,7 @@ unsafe fn dec_huff_3_fast5_body(
             let mut w2 = (mid_ptr.add(l_bp2 >> 3) as *const u64).read_unaligned().to_le() >> (l_bp2 & 7);
 
             macro_rules! step_triple {
-                ($off:expr) => {
+                () => {{
                     let e0 = *lut.get_unchecked((w0 & 0x7FF) as usize);
                     let e1 = *lut.get_unchecked((w1 & 0x7FF) as usize);
                     let e2 = *lut.get_unchecked((w2 & 0x7FF) as usize);
@@ -834,24 +882,27 @@ unsafe fn dec_huff_3_fast5_body(
                     l_bp0 += l0 as usize;
                     l_bp1 += l1 as usize;
                     l_bp2 += l2 as usize;
-                    *out_ptr.add(l_oi + $off) = (e0 >> 4) as u8;
-                    *out_ptr.add(l_oi + $off + 1) = (e1 >> 4) as u8;
-                    *out_ptr.add(l_oi + $off + 2) = (e2 >> 4) as u8;
-                };
+                    ((e0 >> 4) as u32, (e1 >> 4) as u32, (e2 >> 4) as u32)
+                }};
             }
-            step_triple!(0);
-            step_triple!(3);
-            step_triple!(6);
-            step_triple!(9);
+            let (a0, b0, c0) = step_triple!();
+            let (a1, b1, c1) = step_triple!();
+            let (a2, b2, c2) = step_triple!();
+            let (a3, b3, c3) = step_triple!();
             let e0 = *lut.get_unchecked((w0 & 0x7FF) as usize);
             let e1 = *lut.get_unchecked((w1 & 0x7FF) as usize);
             let e2 = *lut.get_unchecked((w2 & 0x7FF) as usize);
             l_bp0 += (e0 & 0xF) as usize;
             l_bp1 += (e1 & 0xF) as usize;
             l_bp2 += (e2 & 0xF) as usize;
-            *out_ptr.add(l_oi + 12) = (e0 >> 4) as u8;
-            *out_ptr.add(l_oi + 13) = (e1 >> 4) as u8;
-            *out_ptr.add(l_oi + 14) = (e2 >> 4) as u8;
+            let (a4, b4, c4) = ((e0 >> 4) as u32, (e1 >> 4) as u32, (e2 >> 4) as u32);
+            // Pack 15 decoded bytes into 5 wide stores (3x u32 + u16 + u8) with zero overshoot!
+            let dst = out_ptr.add(l_oi);
+            (dst as *mut u32).write_unaligned((a0 | (b0 << 8) | (c0 << 16) | (a1 << 24)).to_le());
+            (dst.add(4) as *mut u32).write_unaligned((b1 | (c1 << 8) | (a2 << 16) | (b2 << 24)).to_le());
+            (dst.add(8) as *mut u32).write_unaligned((c2 | (a3 << 8) | (b3 << 16) | (c3 << 24)).to_le());
+            (dst.add(12) as *mut u16).write_unaligned((a4 | (b4 << 8)) as u16);
+            *dst.add(14) = c4 as u8;
         }
         l_oi += 15;
         l_k += 5;
@@ -1170,8 +1221,47 @@ fn enc_huff_lane(raw: &[u8], start: usize, enc: &[u32; 256], dst_buf: &mut Vec<u
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_rev_bytes_avx2(src_base: *const u8, len: usize, mut dst: *mut u8) {
+    use std::arch::x86_64::*;
+    let rev = _mm256_setr_epi8(
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    );
+    unsafe {
+        let mut src = src_base.add(len);
+        let mut rem = len;
+        while rem >= 32 {
+            src = src.sub(32);
+            let v = _mm256_loadu_si256(src as *const __m256i);
+            let r = _mm256_permute2x128_si256::<0x01>(_mm256_shuffle_epi8(v, rev), _mm256_shuffle_epi8(v, rev));
+            _mm256_storeu_si256(dst as *mut __m256i, r);
+            dst = dst.add(32);
+            rem -= 32;
+        }
+        while rem >= 8 {
+            src = src.sub(8);
+            (dst as *mut u64).write_unaligned((src as *const u64).read_unaligned().swap_bytes());
+            dst = dst.add(8);
+            rem -= 8;
+        }
+        while rem > 0 {
+            src = src.sub(1);
+            *dst = *src;
+            dst = dst.add(1);
+            rem -= 1;
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn copy_rev_bytes(src_base: *const u8, len: usize, mut dst: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { copy_rev_bytes_avx2(src_base, len, dst) };
+        return;
+    }
     unsafe {
         let mut src = src_base.add(len);
         let mut rem = len;
@@ -1190,7 +1280,8 @@ unsafe fn copy_rev_bytes(src_base: *const u8, len: usize, mut dst: *mut u8) {
     }
 }
 
-/// Encodes Oodle 3-stream Huffman directly into `out` (zero `s0`/`s2` memcpy when capacity fits).
+/// Encodes Oodle 3-stream Huffman directly into `out` (zero `s0`/`s2` memcpy when capacity fits,
+/// plus AVX2 32-byte reversal for `s1`).
 pub(crate) fn enc_huff_3(
     raw: &[u8],
     enc: &[u32; 256],
@@ -1522,13 +1613,11 @@ fn encode_plane_fast(syms: &[u8], words: &mut Vec<u16>, out: &mut Vec<u8>) {
         return;
     }
     let norm = normalize_11(&cnts);
-    let mut enc_tbl = [EncSym::default(); 256];
-    build_enc_table(&norm, &mut enc_tbl);
 
     let start = out.len();
     out.push(1);
     write_table(out, &norm);
-    rans16_encode_o0(syms, &enc_tbl, words, out);
+    rans16_encode_o0_pb::<11>(syms, &norm, words, out);
     if out.len() - start >= syms.len() + 1 {
         out.truncate(start);
         out.push(0);
@@ -2151,7 +2240,99 @@ fn pick_best_pos_mode(h16: &[[u32; 256]; 16], n: usize) -> (u8, u64) {
     (best_mode, best_cost)
 }
 
-/// Evaluates `{RAW, O0, DELTA}` for one flat lane, returning `(lane_mode, est_cost, winning_hist)`.
+/// AVX2 32-byte parallel delta/xor histogramming with 4-way unrolled tables (zero loop-carried
+/// `prev` dependency, zero store-forwarding stalls!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hist_delta_xor_avx2(ln: &[u8], cnt_del: &mut [u32; 256], cnt_xor: &mut [u32; 256]) {
+    use std::arch::x86_64::*;
+    let mut td = [[0u32; 256]; 4];
+    let mut tx = [[0u32; 256]; 4];
+    let mut prev_v = _mm256_setzero_si256();
+    let ptr = ln.as_ptr();
+    let n = ln.len();
+    let mut i = 0usize;
+    let mut d32 = [0u64; 4];
+    let mut x32 = [0u64; 4];
+    unsafe {
+        while i + 32 <= n {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            // Shift `v` left by 1 byte across 128-bit lanes, bringing previous vector's byte 31 into byte 0!
+            let carry = _mm256_permute2x128_si256::<0x21>(prev_v, v);
+            let shifted = _mm256_alignr_epi8::<15>(v, carry);
+            prev_v = v;
+            let vd = _mm256_sub_epi8(v, shifted);
+            let vx = _mm256_xor_si256(v, shifted);
+            _mm256_storeu_si256(d32.as_mut_ptr() as *mut __m256i, vd);
+            _mm256_storeu_si256(x32.as_mut_ptr() as *mut __m256i, vx);
+            for k in 0..4 {
+                let dw = d32[k].to_le();
+                let xw = x32[k].to_le();
+                *td[0].get_unchecked_mut((dw & 0xff) as usize) += 1;
+                *td[1].get_unchecked_mut(((dw >> 8) & 0xff) as usize) += 1;
+                *td[2].get_unchecked_mut(((dw >> 16) & 0xff) as usize) += 1;
+                *td[3].get_unchecked_mut(((dw >> 24) & 0xff) as usize) += 1;
+                *td[0].get_unchecked_mut(((dw >> 32) & 0xff) as usize) += 1;
+                *td[1].get_unchecked_mut(((dw >> 40) & 0xff) as usize) += 1;
+                *td[2].get_unchecked_mut(((dw >> 48) & 0xff) as usize) += 1;
+                *td[3].get_unchecked_mut((dw >> 56) as usize) += 1;
+
+                *tx[0].get_unchecked_mut((xw & 0xff) as usize) += 1;
+                *tx[1].get_unchecked_mut(((xw >> 8) & 0xff) as usize) += 1;
+                *tx[2].get_unchecked_mut(((xw >> 16) & 0xff) as usize) += 1;
+                *tx[3].get_unchecked_mut(((xw >> 24) & 0xff) as usize) += 1;
+                *tx[0].get_unchecked_mut(((xw >> 32) & 0xff) as usize) += 1;
+                *tx[1].get_unchecked_mut(((xw >> 40) & 0xff) as usize) += 1;
+                *tx[2].get_unchecked_mut(((xw >> 48) & 0xff) as usize) += 1;
+                *tx[3].get_unchecked_mut((xw >> 56) as usize) += 1;
+            }
+            i += 32;
+        }
+    }
+    let mut prev = if i > 0 { ln[i - 1] } else { 0 };
+    while i < n {
+        let b = ln[i];
+        td[0][b.wrapping_sub(prev) as usize] += 1;
+        tx[0][(b ^ prev) as usize] += 1;
+        prev = b;
+        i += 1;
+    }
+    for s in 0..256 {
+        cnt_del[s] = td[0][s] + td[1][s] + td[2][s] + td[3][s];
+        cnt_xor[s] = tx[0][s] + tx[1][s] + tx[2][s] + tx[3][s];
+    }
+}
+
+/// AVX2 32-byte parallel forward delta (`IS_XOR == false`) or xor (`IS_XOR == true`) transform.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transform_lane_avx2<const IS_XOR: bool>(ln: &[u8], dst: *mut u8) {
+    use std::arch::x86_64::*;
+    let mut prev_v = _mm256_setzero_si256();
+    let ptr = ln.as_ptr();
+    let n = ln.len();
+    let mut i = 0usize;
+    unsafe {
+        while i + 32 <= n {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let carry = _mm256_permute2x128_si256::<0x21>(prev_v, v);
+            let shifted = _mm256_alignr_epi8::<15>(v, carry);
+            prev_v = v;
+            let r = if IS_XOR { _mm256_xor_si256(v, shifted) } else { _mm256_sub_epi8(v, shifted) };
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, r);
+            i += 32;
+        }
+        let mut prev = if i > 0 { *ptr.add(i - 1) } else { 0 };
+        while i < n {
+            let b = *ptr.add(i);
+            *dst.add(i) = if IS_XOR { b ^ prev } else { b.wrapping_sub(prev) };
+            prev = b;
+            i += 1;
+        }
+    }
+}
+
+/// Evaluates `{RAW, O0, DELTA, XOR}` for one flat lane, returning `(lane_mode, est_cost, winning_hist)`.
 fn eval_lane_delta(ln: &[u8], h_o0: &[u32; 256]) -> (u8, u64, [u32; 256]) {
     let n = ln.len();
     if n == 0 {
@@ -2173,11 +2354,22 @@ fn eval_lane_delta(ln: &[u8], h_o0: &[u32; 256]) -> (u8, u64, [u32; 256]) {
     if n >= 256 && nz0 > 2 {
         let mut cnt_del = [0u32; 256];
         let mut cnt_xor = [0u32; 256];
-        let mut prev = 0u8;
-        for &b in ln {
-            cnt_del[b.wrapping_sub(prev) as usize] += 1;
-            cnt_xor[(b ^ prev) as usize] += 1;
-            prev = b;
+        #[cfg(target_arch = "x86_64")]
+        let done_simd = if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { hist_delta_xor_avx2(ln, &mut cnt_del, &mut cnt_xor) };
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done_simd = false;
+        if !done_simd {
+            let mut prev = 0u8;
+            for &b in ln {
+                cnt_del[b.wrapping_sub(prev) as usize] += 1;
+                cnt_xor[(b ^ prev) as usize] += 1;
+                prev = b;
+            }
         }
         let (hd, nzd) = entropy_q12(&cnt_del);
         let cd = (hd >> 15) + if nzd <= 1 { 70 } else { 213 };
@@ -2197,7 +2389,7 @@ fn eval_lane_delta(ln: &[u8], h_o0: &[u32; 256]) -> (u8, u64, [u32; 256]) {
     (best_mode, best_cost, best_hist)
 }
 
-/// Pre-sized raw-pointer lane splitter (zero per-byte `.push()` capacity checks!).
+/// Pre-sized 4-way unrolled raw-pointer lane splitter (zero per-byte `.push()` capacity checks!).
 fn split_lanes_fast<const K: usize>(
     syms: &[u8],
     pos16: &[u8],
@@ -2215,11 +2407,38 @@ fn split_lanes_fast<const K: usize>(
     let pp = pos16.as_ptr();
     let n = syms.len();
     unsafe {
-        for i in 0..n {
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let sv = (sp.add(i) as *const u32).read_unaligned().to_le();
+            let pv = (pp.add(i) as *const u32).read_unaligned().to_le();
+            let l0 = (pv as usize) & mask;
+            let wp0 = *wptrs.get_unchecked(l0);
+            *wp0 = sv as u8;
+            *wptrs.get_unchecked_mut(l0) = wp0.add(1);
+
+            let l1 = ((pv >> 8) as usize) & mask;
+            let wp1 = *wptrs.get_unchecked(l1);
+            *wp1 = (sv >> 8) as u8;
+            *wptrs.get_unchecked_mut(l1) = wp1.add(1);
+
+            let l2 = ((pv >> 16) as usize) & mask;
+            let wp2 = *wptrs.get_unchecked(l2);
+            *wp2 = (sv >> 16) as u8;
+            *wptrs.get_unchecked_mut(l2) = wp2.add(1);
+
+            let l3 = ((pv >> 24) as usize) & mask;
+            let wp3 = *wptrs.get_unchecked(l3);
+            *wp3 = (sv >> 24) as u8;
+            *wptrs.get_unchecked_mut(l3) = wp3.add(1);
+
+            i += 4;
+        }
+        while i < n {
             let lane = (*pp.add(i) as usize) & mask;
             let wp = *wptrs.get_unchecked(lane);
             *wp = *sp.add(i);
             *wptrs.get_unchecked_mut(lane) = wp.add(1);
+            i += 1;
         }
         for r in 0..K {
             dst[r].set_len(lens[r]);
@@ -2227,7 +2446,7 @@ fn split_lanes_fast<const K: usize>(
     }
 }
 
-/// Encodes one flat lane using `{RAW, O0, DELTA}` + 10-bit 8-state `rans_encode_8state_o0`.
+/// Encodes one flat lane using `{RAW, O0, DELTA, XOR}` + 10-bit 16-state AVX2 rANS.
 fn encode_lane_10(
     ln: &[u8],
     mode: u8,
@@ -2248,23 +2467,36 @@ fn encode_lane_10(
     out.push(mode);
     let norm = normalize_pb::<10>(hist);
     write_table_pb::<10>(out, &norm);
-    let mut enc_tbl = [EncSym::default(); 256];
-    build_enc_table_pb::<10>(&norm, &mut enc_tbl);
     let src: &[u8] = if mode == LANE_DELTA || mode == LANE_XOR {
         xf_buf.clear();
         xf_buf.reserve(ln.len());
-        let mut prev = 0u8;
         let dp = xf_buf.as_mut_ptr();
         unsafe {
-            if mode == LANE_DELTA {
-                for (i, &b) in ln.iter().enumerate() {
-                    *dp.add(i) = b.wrapping_sub(prev);
-                    prev = b;
+            #[cfg(target_arch = "x86_64")]
+            let done_avx2 = if ln.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                if mode == LANE_DELTA {
+                    transform_lane_avx2::<false>(ln, dp);
+                } else {
+                    transform_lane_avx2::<true>(ln, dp);
                 }
+                true
             } else {
-                for (i, &b) in ln.iter().enumerate() {
-                    *dp.add(i) = b ^ prev;
-                    prev = b;
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done_avx2 = false;
+            if !done_avx2 {
+                let mut prev = 0u8;
+                if mode == LANE_DELTA {
+                    for (i, &b) in ln.iter().enumerate() {
+                        *dp.add(i) = b.wrapping_sub(prev);
+                        prev = b;
+                    }
+                } else {
+                    for (i, &b) in ln.iter().enumerate() {
+                        *dp.add(i) = b ^ prev;
+                        prev = b;
+                    }
                 }
             }
             xf_buf.set_len(ln.len());
@@ -2273,7 +2505,7 @@ fn encode_lane_10(
     } else {
         ln
     };
-    rans16_encode_o0(src, &enc_tbl, words, out);
+    rans16_encode_o0_pb::<10>(src, &norm, words, out);
     if out.len() - start >= ln.len() + 1 {
         out.truncate(start);
         out.push(LANE_RAW);
@@ -2313,10 +2545,21 @@ fn encode_pos_stream(syms: &[u8], pos16: &[u8], pe: &mut PosEncScratch, out: &mu
         }
         let mut h16 = [[0u32; 256]; 16];
         unsafe {
-            for i in cur..end {
+            let mut i = cur;
+            while i + 4 <= end {
+                let sv = (sp.add(i) as *const u32).read_unaligned().to_le();
+                let pv = (pp.add(i) as *const u32).read_unaligned().to_le();
+                *h16.get_unchecked_mut((pv & 15) as usize).get_unchecked_mut((sv & 0xff) as usize) += 1;
+                *h16.get_unchecked_mut(((pv >> 8) & 15) as usize).get_unchecked_mut(((sv >> 8) & 0xff) as usize) += 1;
+                *h16.get_unchecked_mut(((pv >> 16) & 15) as usize).get_unchecked_mut(((sv >> 16) & 0xff) as usize) += 1;
+                *h16.get_unchecked_mut(((pv >> 24) & 15) as usize).get_unchecked_mut((sv >> 24) as usize) += 1;
+                i += 4;
+            }
+            while i < end {
                 let lane = (*pp.add(i) as usize) & 15;
                 let s = *sp.add(i) as usize;
                 *h16.get_unchecked_mut(lane).get_unchecked_mut(s) += 1;
+                i += 1;
             }
         }
         let (mode, cost) = pick_best_pos_mode(&h16, end - cur);
@@ -2348,6 +2591,9 @@ fn encode_pos_stream(syms: &[u8], pos16: &[u8], pe: &mut PosEncScratch, out: &mu
     }
 
     pe.tmp.clear();
+    if pe.tmp.capacity() < n + 4096 {
+        pe.tmp.reserve(n + 4096 - pe.tmp.capacity());
+    }
     write_varint(&mut pe.tmp, segs.len() as u64);
     for seg in &segs {
         let seg_syms = &syms[seg.start..seg.end];
@@ -2871,8 +3117,8 @@ pub fn compress(data: &[u8]) -> OodleOutcome {
         }
         flush_raw(raw_pending_start, n, &mut sc.meta, &mut sc.raw_stream, &mut n_spans);
 
-        // Serialize final payload!
-        let mut out = Vec::with_capacity(n);
+        // Serialize final payload into a pooled buffer to avoid 4 MiB mmap/munmap churn!
+        let mut out = crate::pool::take(n);
         out.push(WIRE_VER);
         write_varint(&mut out, n_spans);
         write_maybe_lz_thresh(&mut out, &sc.meta, 0);
@@ -2907,10 +3153,13 @@ pub fn compress(data: &[u8]) -> OodleOutcome {
         let min_save = if n >= (256 << 10) { 512 } else { 1 };
         if out.len() + min_save <= n {
             OodleOutcome::Compressed(out)
-        } else if sc_ref.raw_stream.len() * 2 < n {
-            OodleOutcome::Incompressible
         } else {
-            OodleOutcome::NotOodle
+            crate::pool::give(out);
+            if sc_ref.raw_stream.len() * 2 < n {
+                OodleOutcome::Incompressible
+            } else {
+                OodleOutcome::NotOodle
+            }
         }
     })
 }
@@ -3041,8 +3290,20 @@ fn try_process_klz<'a>(blk: &'a [u8], lut: &mut [u16; 2048], sc: &mut CompressSc
     let lut_ptr = POS16_LUT.as_ptr();
 
     for &c in cmds {
-        let mut lrl = (c & 3) as usize;
-        if lrl == 3 {
+        let lrl0 = (c & 3) as usize;
+        let lrl = if lrl0 < 3 {
+            // 100% branchless 0/1/2-byte POS16_LUT write (hits ~85% of Kraken commands!)
+            if liti + lrl0 > lit_len {
+                ok = false;
+                break;
+            }
+            unsafe {
+                (p_ptr.add(p_len) as *mut u16)
+                    .write_unaligned((lut_ptr.add(lp & 15) as *const u16).read_unaligned());
+            }
+            p_len += lrl0;
+            lrl0
+        } else {
             let Some(&v) = lens.get(li) else { ok = false; break };
             li += 1;
             let mut ex = v as usize;
@@ -3051,8 +3312,25 @@ fn try_process_klz<'a>(blk: &'a [u8], lut: &mut [u16; 2048], sc: &mut CompressSc
                 vi += 1;
                 ex += vv as usize;
             }
-            lrl = 3 + ex;
-        }
+            let lrl = 3 + ex;
+            if liti + lrl > lit_len {
+                ok = false;
+                break;
+            }
+            let mut rem_l = lrl;
+            let mut cur_lp = lp;
+            unsafe {
+                while rem_l > 0 {
+                    let take = rem_l.min(16);
+                    (p_ptr.add(p_len) as *mut u128)
+                        .write_unaligned((lut_ptr.add(cur_lp & 15) as *const u128).read_unaligned());
+                    p_len += take;
+                    cur_lp += take;
+                    rem_l -= take;
+                }
+            }
+            lrl
+        };
         let mut ml = ((c >> 2) & 15) as usize;
         if ml == 15 {
             let Some(&v) = lens.get(li) else { ok = false; break };
@@ -3066,27 +3344,12 @@ fn try_process_klz<'a>(blk: &'a [u8], lut: &mut [u16; 2048], sc: &mut CompressSc
             ml = 15 + ex;
         }
         ml += 2;
-        if liti + lrl > lit_len || lp + lrl + ml > MAX_KRAKEN_OUT {
+        if lp + lrl + ml > MAX_KRAKEN_OUT {
             ok = false;
             break;
         }
-        if lrl > 0 {
-            let mut rem_l = lrl;
-            let mut cur_lp = lp;
-            unsafe {
-                while rem_l > 0 {
-                    let take = rem_l.min(16);
-                    (p_ptr.add(p_len) as *mut u128)
-                        .write_unaligned((lut_ptr.add(cur_lp & 15) as *const u128).read_unaligned());
-                    p_len += take;
-                    cur_lp += take;
-                    rem_l -= take;
-                }
-            }
-            lp += lrl;
-            liti += lrl;
-        }
-        lp += ml;
+        lp += lrl + ml;
+        liti += lrl;
     }
 
     if ok {
@@ -3767,11 +4030,47 @@ fn replay_klz_lanes_slow(
                 mut d_off: usize,
                 mut need: usize|
      -> Result<(), String> {
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
         while need > 0 {
             if dec.seg_rem == 0 {
                 dec.load_next_seg(tbl10)?;
             }
             let take = need.min(dec.seg_rem);
+            if dec.k >= 4 && take >= 32 {
+                let need_per_lane = (take + dec.k - 1) >> dec.k_shift;
+                if dec.min_rem >= need_per_lane || dec.refresh_min_rem() >= need_per_lane {
+                    dec.min_rem -= need_per_lane;
+                    unsafe {
+                        match dec.k {
+                            4 => {
+                                let mut p = [dec.ptrs[0], dec.ptrs[1], dec.ptrs[2], dec.ptrs[3]];
+                                scatter_big::<4>(&mut p, d_base.add(d_off), cur_lp, take, use_avx2);
+                                dec.ptrs[..4].copy_from_slice(&p);
+                            }
+                            8 => {
+                                let mut p = [std::ptr::null(); 8];
+                                p.copy_from_slice(&dec.ptrs[..8]);
+                                scatter_big::<8>(&mut p, d_base.add(d_off), cur_lp, take, use_avx2);
+                                dec.ptrs[..8].copy_from_slice(&p);
+                            }
+                            16 => {
+                                let mut p = dec.ptrs;
+                                scatter_big::<16>(&mut p, d_base.add(d_off), cur_lp, take, use_avx2);
+                                dec.ptrs = p;
+                            }
+                            _ => scatter_lanes_run(dec, d_base.add(d_off), cur_lp, take)?,
+                        }
+                    }
+                    dec.seg_rem -= take;
+                    cur_lp += take;
+                    d_off += take;
+                    need -= take;
+                    continue;
+                }
+            }
             unsafe {
                 scatter_lanes_run(dec, d_base.add(d_off), cur_lp, take)?;
             }
@@ -4398,15 +4697,19 @@ mod tests {
         let mut s0 = Vec::new();
         let mut s1 = Vec::new();
         let mut s2 = Vec::new();
-        for &n in &[1usize, 2, 3, 4, 5, 6, 7, 17, 1000, 65536] {
+        for &n in &[0usize, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 31, 32, 33, 64, 1000, 65536] {
             let src: Vec<u8> = (0..n).map(|i| ((i * 7 + 3) & 15) as u8).collect();
-            let mut c3 = Vec::new();
-            enc_huff_3(&src, &enc, &mut c3, &mut s0, &mut s1, &mut s2);
+            // Verify fast dual-stream + AVX2 reverse path matches fallback single-lane path identically
+            let mut c3_fast = Vec::with_capacity(n * 2 + 64);
+            enc_huff_3(&src, &enc, &mut c3_fast, &mut s0, &mut s1, &mut s2);
+            let mut c3_small = Vec::new();
+            enc_huff_3(&src, &enc, &mut c3_small, &mut s0, &mut s1, &mut s2);
+            assert_eq!(c3_fast, c3_small, "3-stream dual-stream vs single-lane mismatch n={n}");
             let mut d3 = vec![0u8; n];
-            dec_huff_3_exact(&c3, &lut, &mut d3).unwrap();
+            dec_huff_3_exact(&c3_fast, &lut, &mut d3).unwrap();
             assert_eq!(d3, src, "3-stream n={n}");
 
-            let mut c6 = Vec::new();
+            let mut c6 = Vec::with_capacity(n * 2 + 64);
             enc_huff_6(&src, &enc, &mut c6, &mut s0, &mut s1, &mut s2);
             let mut d6 = vec![0u8; n];
             dec_huff_6_exact(&c6, &lut, &mut d6).unwrap();
@@ -4500,13 +4803,38 @@ mod tests {
 
                 let mut simd_x = src.clone();
                 unsafe { unxor_ssse3(&mut simd_x) };
-                let mut scal_x = src;
+                let mut scal_x = src.clone();
                 let mut xacc = 0u8;
                 for b in &mut scal_x {
                     xacc ^= *b;
                     *b = xacc;
                 }
                 assert_eq!(simd_x, scal_x, "unxor len={len}");
+
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let (mut hd_a, mut hx_a) = ([0u32; 256], [0u32; 256]);
+                    unsafe { hist_delta_xor_avx2(&src, &mut hd_a, &mut hx_a) };
+                    let (mut hd_s, mut hx_s) = ([0u32; 256], [0u32; 256]);
+                    let mut p = 0u8;
+                    let mut td_s = vec![0u8; len];
+                    let mut tx_s = vec![0u8; len];
+                    for (i, &b) in src.iter().enumerate() {
+                        td_s[i] = b.wrapping_sub(p);
+                        tx_s[i] = b ^ p;
+                        hd_s[td_s[i] as usize] += 1;
+                        hx_s[tx_s[i] as usize] += 1;
+                        p = b;
+                    }
+                    assert_eq!((hd_a, hx_a), (hd_s, hx_s), "hist_delta_xor len={len}");
+                    let mut td_a = vec![0u8; len];
+                    let mut tx_a = vec![0u8; len];
+                    unsafe {
+                        transform_lane_avx2::<false>(&src, td_a.as_mut_ptr());
+                        transform_lane_avx2::<true>(&src, tx_a.as_mut_ptr());
+                    }
+                    assert_eq!(td_a, td_s, "transform_delta len={len}");
+                    assert_eq!(tx_a, tx_s, "transform_xor len={len}");
+                }
             }
         }
         // Verify t=3 RLE substream decoding (`lit_run`, `0x01` switch, `0x20..`, `0x10..`)

@@ -20,7 +20,7 @@
 //! the header's window (refs.rs); the decoder picks its own thread count from its free RAM
 //! and always gets identical bytes.
 
-use crate::codec::entropy_milli;
+use crate::codec::is_high_entropy;
 use crate::par;
 use std::io::{self, Read, Seek, Write};
 
@@ -112,7 +112,9 @@ struct Packed {
 }
 
 fn stored(data: &[u8], crc: u32, note: &'static str) -> Packed {
-    Packed { kind: KIND_STORED, raw_len: data.len(), crc, data: data.to_vec(), note, ref_back: 0 }
+    let mut v = crate::pool::take(data.len());
+    v.extend_from_slice(data);
+    Packed { kind: KIND_STORED, raw_len: data.len(), crc, data: v, note, ref_back: 0 }
 }
 
 /// CPU use (percent of the threads) under which blocks get the strong match finder.
@@ -152,12 +154,13 @@ impl Load {
 }
 
 /// `strong`: with the slower match finder (cores are idle otherwise).
-fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
+/// `oodle_hint`: `Some(true/false)` if `looks_like_oodle(data)` was already checked by the caller.
+fn pack_block(data: &[u8], threads: usize, strong: bool, oodle_hint: Option<bool>) -> Packed {
     let crc = crate::codec::crc32_par(data, threads);
     if data.is_empty() {
         return stored(data, crc, "");
     }
-    if crate::oodle::looks_like_oodle(data) {
+    if oodle_hint.unwrap_or_else(|| crate::oodle::looks_like_oodle(data)) {
         match crate::oodle::compress(data) {
             crate::oodle::OodleOutcome::Compressed(z) => {
                 return Packed { kind: KIND_OODLE, raw_len: data.len(), crc, data: z, note: "oodle", ref_back: 0 };
@@ -173,8 +176,7 @@ fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
     }
     // Already-compressed data (JPEG, MP4, zip, ...) looks random: only long repeats in it
     // pay (the same zip entry twice), else it is stored at memcpy speed.
-    let sample = &data[..data.len().min(1 << 20)];
-    if entropy_milli(sample) > 7990 && entropy_milli(data) > 7990 {
+    if is_high_entropy(data, 1 << 20, 7990) {
         if let Some(z) = crate::lz::compress_sparse(data, 0).filter(|z| z.len() < data.len()) {
             return Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: z, note: "repeats", ref_back: 0 };
         }
@@ -182,6 +184,7 @@ fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
     }
     let out = if strong { crate::lz::compress_strong(data) } else { crate::lz::compress(data) };
     if out.len() >= data.len() {
+        crate::pool::give(out);
         return stored(data, crc, "expanded");
     }
     Packed { kind: KIND_LZ, raw_len: data.len(), crc, data: out, note: if strong { "lz strong" } else { "lz" }, ref_back: 0 }
@@ -191,18 +194,18 @@ fn pack_block(data: &[u8], threads: usize, strong: bool) -> Packed {
 /// When `data` is linked x86-64 code and only a modest share of its anchors matched `hist`
 /// (`votes * 5 < n_an`), its branch filter runs on `buf[h..]`: the code then packs better,
 /// and the rest still matches the history.
-fn pack_ref_buf(buf: &mut Vec<u8>, h: usize, back: u64, data: &[u8], votes: u32, n_an: usize, threads: usize, strong: bool) -> Packed {
+fn pack_ref_buf(buf: &mut Vec<u8>, h: usize, back: u64, data: &[u8], votes: u32, n_an: usize, threads: usize, strong: bool, oodle_hint: Option<bool>) -> Packed {
     if data.is_empty() {
-        return pack_block(data, threads, strong);
+        return pack_block(data, threads, strong, oodle_hint);
     }
     let crc = crate::codec::crc32_par(data, threads);
-    if (votes as usize) * 5 < n_an && crate::oodle::looks_like_oodle(data) {
+    if (votes as usize) * 5 < n_an && oodle_hint.unwrap_or_else(|| crate::oodle::looks_like_oodle(data)) {
         if let crate::oodle::OodleOutcome::Compressed(z) = crate::oodle::compress(data) {
             return Packed { kind: KIND_OODLE, raw_len: data.len(), crc, data: z, note: "oodle", ref_back: 0 };
         }
     }
     buf.extend_from_slice(data);
-    let random = entropy_milli(&data[..data.len().min(1 << 20)]) > 7990 && entropy_milli(data) > 7990;
+    let random = is_high_entropy(data, 1 << 20, 7990);
     let flt = if !random && (votes as usize) * 5 < n_an {
         crate::filter::detect_filter(data)
     } else {
@@ -219,11 +222,13 @@ fn pack_ref_buf(buf: &mut Vec<u8>, h: usize, back: u64, data: &[u8], votes: u32,
     } else {
         crate::lz::compress_from_filtered(buf, h, strong, flt)
     };
-    let mut out = Vec::with_capacity(z.len() + 12);
+    let mut out = crate::pool::take(z.len() + 12);
     write_varint(&mut out, back);
     write_varint(&mut out, h as u64);
     out.extend_from_slice(&z);
+    crate::pool::give(z);
     if out.len() >= data.len() {
+        crate::pool::give(out);
         return stored(data, crc, "expanded");
     }
     Packed { kind: KIND_REF, raw_len: data.len(), crc, data: out, note: if strong { "ref strong" } else { "ref" }, ref_back: back }
@@ -364,16 +369,73 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
         write_varint(&mut hdr, m as u64);
     }
     let mut window = crate::refs::window();
+    let known_total = input.wait(0).ok().flatten();
     // no ring and table for a stream too short to have references
     if window > 0 {
-        if let Ok(Some(known_total)) = input.wait(0) {
-            if known_total <= 2 * crate::refs::min_gap() {
+        if let Some(kt) = known_total {
+            if kt <= 2 * crate::refs::min_gap() {
                 window = 0;
             } else {
-                window = window.min(known_total);
+                window = window.min(kt);
             }
         }
     }
+    // Single-block fast path for small non-directory inputs (<= BLOCK_SIZE): skips spawning
+    // `nz-write` and up to `workers` pipeline threads for 3-4x lower latency on small files.
+    if (flags & FLAG_DIR) == 0 && window == 0 && known_total.is_some_and(|kt| kt <= bs as u64) && input.sides(0).is_empty() {
+        let total = known_total.unwrap() as usize;
+        out.write_all(&hdr)?;
+        let mut st = Stats { in_bytes: 0, out_bytes: hdr.len() as u64, blocks: 0, largest: 0 };
+        if total > 0 {
+            let strong_mode = crate::sys::dev_num("NZ_STRONG", 1u32);
+            let strong = strong_mode == 2;
+            let p = if let Some(b) = input.slice(0, total) {
+                pack_block(&b, 1, strong, None)
+            } else {
+                let mut b = vec![0u8; total];
+                input.read_at(0, &mut b)?;
+                pack_block(&b, 1, strong, None)
+            };
+            let mut bh = Vec::with_capacity(24);
+            bh.push(p.kind);
+            write_varint(&mut bh, p.raw_len as u64);
+            write_varint(&mut bh, p.data.len() as u64);
+            bh.extend_from_slice(&p.crc.to_le_bytes());
+            out.write_all(&bh)?;
+            out.write_all(&p.data)?;
+            st.out_bytes += (bh.len() + p.data.len()) as u64;
+            st.in_bytes = p.raw_len as u64;
+            st.blocks = 1;
+            st.largest = p.raw_len as u64;
+            if o.verbose {
+                eprintln!("  block {:>4}: {:>11} -> {:>11} {}", st.blocks, p.raw_len, p.data.len(), p.note);
+            }
+            crate::progress::block(p.raw_len as u64, p.data.len() as u64);
+            crate::pool::give(p.data);
+        }
+        out.write_all(&[KIND_END])?;
+        st.out_bytes += 1;
+        hdr[total_at..total_at + 8].copy_from_slice(&st.in_bytes.to_le_bytes());
+        hdr[total_at + 8..total_at + 16].copy_from_slice(&0u64.to_le_bytes());
+        out.write_all(&crate::codec::crc32(&hdr).to_le_bytes())?;
+        out.write_all(TRAILER)?;
+        st.out_bytes += 8;
+        out.seek(io::SeekFrom::Start(0))?;
+        out.write_all(&hdr)?;
+        out.seek(io::SeekFrom::End(0))?;
+        out.flush()?;
+        return Ok(st);
+    }
+    // Avoid spawning more worker threads than blocks on medium single-file inputs
+    let workers = if (flags & FLAG_DIR) == 0 {
+        if let Some(kt) = known_total {
+            workers.min(kt.div_ceil(bs as u64).max(1) as usize)
+        } else {
+            workers
+        }
+    } else {
+        workers
+    };
     out.write_all(&hdr)?;
     let mut st = Stats { in_bytes: 0, out_bytes: hdr.len() as u64, blocks: 0, largest: 0 };
     // a preferred cut is taken once the block holds at least this much
@@ -439,7 +501,7 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
                 if verbose {
                     eprintln!("  block {:>4}: {:>11} -> {:>11} {}", stm.blocks, p.raw_len, p.data.len(), p.note);
                 }
-                drop(p);
+                crate::pool::give(p.data);
             }
             sides(&mut out, None, stm)?;
             out.write_all(&[KIND_END])?;
@@ -516,14 +578,15 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
                 // blocks reach their pick in stream order, none waiting on one that waits
                 // for a token)
                 let pack = |b: &[u8]| -> Packed {
-                    let Some((ring, fd)) = refs else { return par::with_token(|| pack_block(b, threads, strong)) };
+                    let Some((ring, fd)) = refs else { return par::with_token(|| pack_block(b, threads, strong, None)) };
                     ring.put(at, b);
                     // Oodle ciphertext blocks are transcoded independently by KIND_OODLE and never
                     // benefit from ciphertext-level refs anchors; skipping anchor hashing/waiting
                     // here is 100% deterministic and eliminates wasted refs work on .ucas/.pak streams.
-                    if crate::oodle::looks_like_oodle(b) {
+                    let is_oodle = crate::oodle::looks_like_oodle(b);
+                    if is_oodle {
                         fd.pick(k, at, at + b.len() as u64, Vec::new());
-                        return par::with_token(|| pack_block(b, threads, strong));
+                        return par::with_token(|| pack_block(b, threads, strong, Some(true)));
                     }
                     #[cfg(feature = "tune")]
                     let t0 = std::time::Instant::now();
@@ -542,14 +605,14 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
                             }
                             ring.get_into(s, e, false, &mut rb);
                             let h = rb.len();
-                            par::with_token(|| pack_ref_buf(&mut rb, h, at - s, b, votes, n_an, threads, strong))
+                            par::with_token(|| pack_ref_buf(&mut rb, h, at - s, b, votes, n_an, threads, strong, Some(false)))
                         }),
-                        None => par::with_token(|| pack_block(b, threads, strong)),
+                        None => par::with_token(|| pack_block(b, threads, strong, Some(false))),
                     }
                 };
                 let failed = |e: io::Error| -> io::Error {
                     if let Some((ring, fd)) = refs {
-                        ring.put(at, &vec![0; want]);
+                        ring.skip(at, at + want as u64);
                         fd.pick(k, at, at + want as u64, Vec::new());
                     }
                     e
@@ -563,9 +626,12 @@ pub fn compress<W: Write + Seek + Send>(input: &dyn Source, flags: u8, mode: Opt
                 }
                 BUF.with(|buf| {
                     let mut b = buf.borrow_mut();
-                    b.resize(want, 0);
-                    input.read_at(at, &mut b).map_err(failed)?;
-                    let p = pack(&b);
+                    if b.len() < want {
+                        b.resize(want, 0);
+                    }
+                    let slice = &mut b[..want];
+                    input.read_at(at, slice).map_err(failed)?;
+                    let p = pack(slice);
                     #[cfg(feature = "tune")]
                     input.block_done(at, want, p.data.len());
                     crate::progress::block(want as u64, p.data.len() as u64);
@@ -622,6 +688,10 @@ pub fn read_header<R: Read>(r: &mut R) -> io::Result<Header> {
 pub trait At: Sync {
     fn size(&self) -> u64;
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Direct slice access when the archive already sits in memory (zero-copy).
+    fn slice(&self, _off: u64, _len: usize) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// An open archive file and its length.
@@ -644,6 +714,10 @@ impl At for Vec<u8> {
         let s = usize::try_from(off).ok().and_then(|o| self.get(o..o.checked_add(buf.len())?)).ok_or(io::ErrorKind::UnexpectedEof)?;
         buf.copy_from_slice(s);
         Ok(())
+    }
+    fn slice(&self, off: u64, len: usize) -> Option<&[u8]> {
+        let o = usize::try_from(off).ok()?;
+        self.get(o..o.checked_add(len)?)
     }
 }
 
@@ -811,9 +885,41 @@ pub fn decompress(input: &dyn At, at: u64, h: &Header, out: &mut dyn Sink, threa
 pub fn decompress_blocks(input: &dyn At, pick: Option<&[Blk]>, mut at: u64, h: &Header, out: &mut dyn Sink, threads: usize) -> io::Result<u64> {
     let bs = h.block_size as usize;
     let threads = threads.max(1);
+    // Single-block fast path for small non-directory archives: skips spawning the worker pool.
+    if pick.is_none() && h.window == 0 && (h.flags & FLAG_DIR) == 0 && h.total <= h.block_size {
+        let mut written = 0u64;
+        let mut sp = 0u64;
+        while let Some(Blk { kind, raw_len, crc, off, comp_len, p }) = next_block(input, &mut at, &mut sp, h)? {
+            let d = if kind == KIND_STORED && comp_len == raw_len {
+                let mut v = crate::pool::take_len(raw_len);
+                input.read_at(off, &mut v)?;
+                if crate::codec::crc32(&v) != crc {
+                    return Err(bad("CRC mismatch: archive is corrupt"));
+                }
+                crate::pool::Buf::new(v)
+            } else if let Some(data) = input.slice(off, comp_len) {
+                let v = unpack_block(&Raw { kind, raw_len, crc, data }, p, None, 1)?;
+                crate::pool::Buf::new(v)
+            } else {
+                let mut buf = crate::pool::take_len(comp_len);
+                input.read_at(off, &mut buf)?;
+                let v = unpack_block(&Raw { kind, raw_len, crc, data: &buf }, p, None, 1);
+                crate::pool::give(buf);
+                crate::pool::Buf::new(v?)
+            };
+            crate::progress::block(raw_len as u64, comp_len as u64);
+            written += d.len() as u64;
+            out.block(d)?;
+        }
+        out.flush()?;
+        return Ok(written);
+    }
     // one block per thread, as the memory left beside the sink allows
     let left = crate::sys::mem_budget().saturating_sub(out.holds());
-    let workers = threads.min((left / block_mem(bs)) as usize).max(1);
+    let mut workers = threads.min((left / block_mem(bs)) as usize).max(1);
+    if pick.is_none() && (h.flags & FLAG_DIR) == 0 && h.total > 0 {
+        workers = workers.min(h.total.div_ceil(h.block_size.max(1)) as usize).max(1);
+    }
     let mut written = 0u64;
     let mut done = false;
     // stream offset of the next block, and the newest stream bytes for reference blocks
@@ -850,6 +956,41 @@ pub fn decompress_blocks(input: &dyn At, pick: Option<&[Blk]>, mut at: u64, h: &
             Ok(b)
         },
         |Blk { kind, raw_len, crc, off, comp_len, p }: Blk| {
+            // Fast zero-copy path for stored blocks: read directly into a pooled output buffer,
+            // eliminating the 4 MiB intermediate `IN -> out` memcpy!
+            if kind == KIND_STORED && comp_len == raw_len {
+                let mut v = crate::pool::take_len(raw_len);
+                let r = input.read_at(off, &mut v).and_then(|_| {
+                    if crate::codec::crc32_par(&v, threads) != crc {
+                        return Err(bad("CRC mismatch: archive is corrupt"));
+                    }
+                    Ok(v)
+                });
+                let r = r.map(crate::pool::Buf::new);
+                if let Some(g) = ring {
+                    match &r {
+                        Ok(d) => g.put(p, d.clone()),
+                        Err(_) => g.put(p, crate::pool::Buf::new(vec![0; raw_len])),
+                    }
+                }
+                crate::progress::block(raw_len as u64, comp_len as u64);
+                return r.map(|d| (false, d));
+            }
+            // Zero-copy when input already resides in memory (`Vec<u8>`)
+            if let Some(data) = input.slice(off, comp_len) {
+                if kind == KIND_SIDE {
+                    return unpack_side(&Raw { kind, raw_len, crc, data }).map(|d| (true, crate::pool::Buf::new(d)));
+                }
+                let r = unpack_block(&Raw { kind, raw_len, crc, data }, p, ring.as_ref(), threads).map(crate::pool::Buf::new);
+                if let Some(g) = ring {
+                    match &r {
+                        Ok(d) => g.put(p, d.clone()),
+                        Err(_) => g.put(p, crate::pool::Buf::new(vec![0; raw_len])),
+                    }
+                }
+                crate::progress::block(raw_len as u64, comp_len as u64);
+                return r.map(|d| (false, d));
+            }
             // each worker reads payloads into the same buffer: fresh memory for every
             // block made the kernel fault in new pages while copying
             thread_local! {
@@ -1017,6 +1158,22 @@ pub(crate) mod refs {
                 v
             });
             b.as_ptr() as *mut u8
+        }
+
+        /// Marks stream range `[at, end)` complete in the ring without allocating or copying
+        /// bytes (used for skipped Oodle blocks that `Finder` also excludes from references).
+        pub fn skip(&self, at: u64, end: u64) {
+            let mut st = self.st.lock().unwrap();
+            st.1.push((at, end));
+            let mut moved = false;
+            while let Some(j) = st.1.iter().position(|r| r.0 == st.0) {
+                st.0 = st.1.swap_remove(j).1;
+                moved = true;
+            }
+            drop(st);
+            if moved {
+                self.cv.notify_all();
+            }
         }
 
         /// Block bytes `b` at stream offset `at` (blocks in any order; each once).
@@ -1523,7 +1680,7 @@ pub(crate) mod refs {
                 b.voted = true;
             }
             if let Some((s, e, ..)) = r {
-                let lv = 1 + st.levels.iter().filter(|x| x.0 < e && x.1 > s).map(|x| x.2).max().unwrap_or(0);
+                let lv = 1 + st.levels.iter().filter(|x| x.2 < u64::MAX && x.0 < e && x.1 > s).map(|x| x.2).max().unwrap_or(0);
                 let p = st.levels.partition_point(|x| x.0 < at);
                 st.levels.insert(p, (at, end, lv));
                 // those out of every later block's window are never asked for

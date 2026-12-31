@@ -93,28 +93,86 @@ const LOG2_FRAC: [u16; 256] = {
     t
 };
 
-/// Shannon entropy of histogram `f` in Q12 bits (bits * 4096).
-#[inline(never)]
-pub(crate) fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
+/// Single-pass AVX2 Shannon entropy of histogram `f` in Q12 bits:
+/// `sum_{c>0} c*(lt - log2(c)) == tot*lt - sum_{c>0} c*log2(c)` (exact integer identity!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1")]
+unsafe fn entropy_q12_avx2(f: &[u32; 256]) -> (u64, usize) {
+    use std::arch::x86_64::*;
+    let ptr = f.as_ptr();
+    let zero = _mm256_setzero_si256();
     let mut tot = 0u64;
     let mut nz = 0usize;
-    for &c in f {
-        if c > 0 {
-            tot += c as u64;
-            nz += 1;
+    let mut sum_cl = 0u64;
+    let mut i = 0usize;
+    unsafe {
+        while i < 256 {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let z = _mm256_cmpeq_epi32(v, zero);
+            let mut m = (!_mm256_movemask_ps(_mm256_castsi256_ps(z))) & 0xFF;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let c = *ptr.add(i + k) as u64;
+                tot += c;
+                nz += 1;
+                sum_cl += c * log2_q12(c);
+            }
+            i += 8;
         }
     }
     if tot == 0 || nz <= 1 {
         return (0, nz);
     }
-    let lt = log2_q12(tot);
-    let mut bits = 0u64;
+    (tot * log2_q12(tot) - sum_cl, nz)
+}
+
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn entropy_q12_scalar(f: &[u32; 256]) -> (u64, usize) {
+    let mut tot = 0u64;
+    let mut nz = 0usize;
+    let mut sum_cl = 0u64;
     for &c in f {
         if c > 0 {
-            bits += c as u64 * (lt - log2_q12(c as u64));
+            let c64 = c as u64;
+            tot += c64;
+            nz += 1;
+            sum_cl += c64 * log2_q12(c64);
         }
     }
-    (bits, nz)
+    if tot == 0 || nz <= 1 {
+        return (0, nz);
+    }
+    (tot * log2_q12(tot) - sum_cl, nz)
+}
+
+/// Shannon entropy of histogram `f` in Q12 bits (bits * 4096).
+#[inline(never)]
+pub(crate) fn entropy_q12(f: &[u32; 256]) -> (u64, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi1") {
+        return unsafe { entropy_q12_avx2(f) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    return entropy_q12_scalar(f);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut tot = 0u64;
+        let mut nz = 0usize;
+        let mut sum_cl = 0u64;
+        for &c in f {
+            if c > 0 {
+                let c64 = c as u64;
+                tot += c64;
+                nz += 1;
+                sum_cl += c64 * log2_q12(c64);
+            }
+        }
+        if tot == 0 || nz <= 1 {
+            return (0, nz);
+        }
+        (tot * log2_q12(tot) - sum_cl, nz)
+    }
 }
 
 // ---------------------------------------------------------------- frequency normalization & tables
@@ -399,10 +457,124 @@ pub(crate) fn build_enc_table(norm: &[u16; 256], out: &mut [EncSym; 256]) {
     build_enc_table_pb::<11>(norm, out);
 }
 
+/// 32-bit Granlund-Montgomery unsigned reciprocal `(m_lo, shr1, shr2)` for exact `x / d`
+/// over all `x: u32` and `d in 1..=2048`:
+/// `t = ((x as u64 * m_lo as u64) >> 32) as u32; q = (t + ((x - t) >> shr1)) >> shr2`.
+#[derive(Clone, Copy)]
+struct Rcp32 {
+    m_lo: u32,
+    shr1: u16,
+    shr2: u16,
+}
+
+const RCP32_2048: [Rcp32; 2049] = {
+    let mut t = [Rcp32 { m_lo: 0, shr1: 0, shr2: 0 }; 2049];
+    let mut d = 1usize;
+    while d <= 2048 {
+        if d == 1 {
+            t[d] = Rcp32 { m_lo: 0, shr1: 0, shr2: 0 };
+        } else if (d & (d - 1)) == 0 {
+            let k = d.trailing_zeros() as u16;
+            t[d] = Rcp32 { m_lo: 0, shr1: 1, shr2: k - 1 };
+        } else {
+            let l = (usize::BITS - d.leading_zeros()) as u32;
+            let m_full = ((1u128 << (32 + l)) + d as u128 - 1) / d as u128;
+            t[d] = Rcp32 { m_lo: (m_full - (1u128 << 32)) as u32, shr1: 1, shr2: (l - 1) as u16 };
+        }
+        d += 1;
+    }
+    t
+};
+
+/// 16-byte AVX2-transposable per-symbol entry for 8-way parallel `rans16_encode_o0`.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct Enc16Avx {
+    max_x_bias: u32,
+    m_lo: u32,
+    shr_pack: u32, // shr1 | (shr2 << 16)
+    cn_pack: u32,  // cum  | (neg_freq << 16)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_enc16_avx<const PB: u32>(norm: &[u16; 256], out: &mut [Enc16Avx; 256]) {
+    let scale = 1u32 << PB;
+    let mut cum = 0u32;
+    for s in 0..256 {
+        let f = norm[s] as u32;
+        if f == 0 {
+            out[s] = Enc16Avx::default();
+        } else if f == scale {
+            out[s] = Enc16Avx {
+                max_x_bias: u32::MAX ^ 0x8000_0000,
+                m_lo: 0,
+                shr_pack: 0,
+                cn_pack: 0,
+            };
+        } else {
+            let max_x = (((RANS_L as u64 >> PB) << 16) * (f as u64) - 1) as u32;
+            let r = RCP32_2048[f as usize];
+            out[s] = Enc16Avx {
+                max_x_bias: max_x ^ 0x8000_0000,
+                m_lo: r.m_lo,
+                shr_pack: (r.shr1 as u32) | ((r.shr2 as u32) << 16),
+                cn_pack: cum | ((scale - f) << 16),
+            };
+        }
+        cum += f;
+    }
+}
+
 /// Fills one context's `(1 << PB)`-entry decode table: `(sym << 24) | (bias << 12) | freq`.
 /// Unused contexts (sum == 0) fill with `0` (detected as corrupt if ever queried).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn build_dec_table_avx2(norm: &[u16; 256], out: &mut [u32]) {
+    use std::arch::x86_64::*;
+    let ptr = out.as_mut_ptr();
+    let v_step = _mm256_setr_epi32(0, 1 << 12, 2 << 12, 3 << 12, 4 << 12, 5 << 12, 6 << 12, 7 << 12);
+    let v_inc = _mm256_set1_epi32(8 << 12);
+    let mut pos = 0usize;
+    for (s, &f) in norm.iter().enumerate() {
+        if f == 0 {
+            continue;
+        }
+        let f = f as usize;
+        let base = ((s as u32) << 24) | (f as u32);
+        let mut bias = 0usize;
+        if f >= 8 {
+            let mut v = _mm256_add_epi32(_mm256_set1_epi32(base as i32), v_step);
+            unsafe {
+                while bias + 8 <= f {
+                    _mm256_storeu_si256(ptr.add(pos + bias) as *mut __m256i, v);
+                    v = _mm256_add_epi32(v, v_inc);
+                    bias += 8;
+                }
+            }
+        }
+        while bias < f {
+            unsafe { *ptr.add(pos + bias) = base | ((bias as u32) << 12) };
+            bias += 1;
+        }
+        pos += f;
+    }
+    if pos == 0 {
+        out.fill(0);
+    }
+}
+
 pub(crate) fn build_dec_table_pb<const PB: u32>(norm: &[u16; 256], out: &mut [u32]) {
     debug_assert_eq!(out.len(), 1usize << PB);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { build_dec_table_avx2(norm, out) };
+        return;
+    }
+    build_dec_table_scalar(norm, out);
+}
+
+fn build_dec_table_scalar(norm: &[u16; 256], out: &mut [u32]) {
     let mut pos = 0usize;
     for (s, &f) in norm.iter().enumerate() {
         if f == 0 {
@@ -456,8 +628,191 @@ fn append_words_rev(words: &[u16], out: &mut Vec<u8>) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+const PACK4_SHUF: [[u8; 16]; 16] = {
+    let mut t = [[0x80u8; 16]; 16];
+    let mut mask = 0usize;
+    while mask < 16 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if (mask & (1 << lane)) != 0 {
+                t[mask][dst] = (lane * 4) as u8;
+                t[mask][dst + 1] = (lane * 4 + 1) as u8;
+                dst += 2;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+const POPCNT4: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_rans16_avx2_body(
+    syms: &[u8],
+    enc16: &[Enc16Avx; 256],
+    states: &mut [u32; 16],
+    wp: &mut *mut u16,
+    mut i: usize,
+) {
+    use std::arch::x86_64::*;
+    let sp = syms.as_ptr();
+    let ep = enc16.as_ptr();
+    let shuf_ptr = PACK4_SHUF.as_ptr();
+    let pop_ptr = POPCNT4.as_ptr();
+    let v_sign = _mm256_set1_epi32(i32::MIN);
+    let v_lo16 = _mm256_set1_epi32(0xFFFF);
+    let mut p = *wp;
+
+    // Store vectors in stream-emit order: sa = [s15..s8], sb = [s7..s0]
+    let mut sa = _mm256_setr_epi32(
+        states[15] as i32, states[14] as i32, states[13] as i32, states[12] as i32,
+        states[11] as i32, states[10] as i32, states[9] as i32, states[8] as i32,
+    );
+    let mut sb = _mm256_setr_epi32(
+        states[7] as i32, states[6] as i32, states[5] as i32, states[4] as i32,
+        states[3] as i32, states[2] as i32, states[1] as i32, states[0] as i32,
+    );
+
+    macro_rules! step8 {
+        ($s:expr, $base:expr) => {{
+            // Load 8 Enc16 entries in emit order: lanes 0..7 = syms[base+7 .. base+0]
+            let r0 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_load_si128(ep.add(*sp.add($base + 7) as usize) as *const __m128i)),
+                _mm_load_si128(ep.add(*sp.add($base + 3) as usize) as *const __m128i),
+            );
+            let r1 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_load_si128(ep.add(*sp.add($base + 6) as usize) as *const __m128i)),
+                _mm_load_si128(ep.add(*sp.add($base + 2) as usize) as *const __m128i),
+            );
+            let r2 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_load_si128(ep.add(*sp.add($base + 5) as usize) as *const __m128i)),
+                _mm_load_si128(ep.add(*sp.add($base + 1) as usize) as *const __m128i),
+            );
+            let r3 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_load_si128(ep.add(*sp.add($base + 4) as usize) as *const __m128i)),
+                _mm_load_si128(ep.add(*sp.add($base) as usize) as *const __m128i),
+            );
+            // 4x4 in-lane 32-bit transpose: 8 single-cycle instructions, zero gathers!
+            let t0 = _mm256_unpacklo_epi32(r0, r1);
+            let t1 = _mm256_unpackhi_epi32(r0, r1);
+            let t2 = _mm256_unpacklo_epi32(r2, r3);
+            let t3 = _mm256_unpackhi_epi32(r2, r3);
+            let v_max_b = _mm256_unpacklo_epi64(t0, t2);
+            let v_mlo = _mm256_unpackhi_epi64(t0, t2);
+            let v_sh = _mm256_unpacklo_epi64(t1, t3);
+            let v_cn = _mm256_unpackhi_epi64(t1, t3);
+
+            let need = _mm256_cmpgt_epi32(_mm256_xor_si256($s, v_sign), v_max_b);
+            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(need)) as usize;
+            let m_lo = mask & 15;
+            let m_hi = mask >> 4;
+            let lo128 = _mm256_castsi256_si128($s);
+            let hi128 = _mm256_extracti128_si256::<1>($s);
+            let pk0 = _mm_shuffle_epi8(lo128, _mm_loadu_si128(shuf_ptr.add(m_lo) as *const __m128i));
+            _mm_storel_epi64(p as *mut __m128i, pk0);
+            p = p.add(*pop_ptr.add(m_lo) as usize);
+            let pk1 = _mm_shuffle_epi8(hi128, _mm_loadu_si128(shuf_ptr.add(m_hi) as *const __m128i));
+            _mm_storel_epi64(p as *mut __m128i, pk1);
+            p = p.add(*pop_ptr.add(m_hi) as usize);
+
+            let x = _mm256_blendv_epi8($s, _mm256_srli_epi32::<16>($s), need);
+            // 8-wide exact mulhi_u32(x, m_lo) using vpmuludq
+            let pe = _mm256_mul_epu32(x, v_mlo);
+            let po = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), _mm256_srli_epi64::<32>(v_mlo));
+            let t = _mm256_blend_epi32::<0xAA>(_mm256_srli_epi64::<32>(pe), po);
+            let shr1 = _mm256_and_si256(v_sh, v_lo16);
+            let shr2 = _mm256_srli_epi32::<16>(v_sh);
+            let q = _mm256_srlv_epi32(_mm256_add_epi32(t, _mm256_srlv_epi32(_mm256_sub_epi32(x, t), shr1)), shr2);
+            let cum = _mm256_and_si256(v_cn, v_lo16);
+            let neg = _mm256_srli_epi32::<16>(v_cn);
+            $s = _mm256_add_epi32(_mm256_add_epi32(x, cum), _mm256_mullo_epi32(q, neg));
+        }};
+    }
+
+    unsafe {
+        while i >= 16 {
+            i -= 16;
+            step8!(sa, i + 8);
+            step8!(sb, i);
+        }
+        let mut ta = [0u32; 8];
+        let mut tb = [0u32; 8];
+        _mm256_storeu_si256(ta.as_mut_ptr() as *mut __m256i, sa);
+        _mm256_storeu_si256(tb.as_mut_ptr() as *mut __m256i, sb);
+        for k in 0..8 {
+            states[15 - k] = ta[k];
+            states[7 - k] = tb[k];
+        }
+    }
+    *wp = p;
+}
+
 /// Order-0 branchless 16-state rANS encoder matching the dual-vector AVX2 16-state decoder.
-pub(crate) fn rans16_encode_o0(syms: &[u8], enc_tbl: &[EncSym; 256], words: &mut Vec<u16>, out: &mut Vec<u8>) {
+pub(crate) fn rans16_encode_o0_pb<const PB: u32>(
+    syms: &[u8],
+    norm: &[u16; 256],
+    words: &mut Vec<u16>,
+    out: &mut Vec<u8>,
+) {
+    let n = syms.len();
+    words.clear();
+    words.reserve(n + 24);
+    let w_start = words.as_mut_ptr();
+    let mut wp = w_start;
+    let mut states = [RANS_L; 16];
+    let mut i = n;
+    let mut enc_tbl = [EncSym::default(); 256];
+    build_enc_table_pb::<PB>(norm, &mut enc_tbl);
+    unsafe {
+        let sp = syms.as_ptr();
+        while (i & 15) != 0 {
+            i -= 1;
+            let st = i & 15;
+            states[st] = rans_put_raw(states[st], enc_tbl.get_unchecked(*sp.add(i) as usize), &mut wp);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if i >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+            let mut enc16 = [Enc16Avx::default(); 256];
+            build_enc16_avx::<PB>(norm, &mut enc16);
+            encode_rans16_avx2_body(syms, &enc16, &mut states, &mut wp, i);
+            i = 0;
+        }
+        while i >= 16 {
+            i -= 16;
+            for pair in (0..8usize).rev() {
+                let hi = pair * 2 + 1;
+                let lo = pair * 2;
+                let e_hi = enc_tbl.get_unchecked(*sp.add(i + hi) as usize);
+                let e_lo = enc_tbl.get_unchecked(*sp.add(i + lo) as usize);
+                let (ns_hi, ns_lo) = rans_put_pair(states[hi], e_hi, states[lo], e_lo, &mut wp);
+                states[hi] = ns_hi;
+                states[lo] = ns_lo;
+            }
+        }
+        let nw = wp.offset_from(w_start) as usize;
+        words.set_len(nw);
+    }
+    out.reserve(64 + 5 + words.len() * 2);
+    for s in states {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    write_varint(out, words.len() as u64);
+    append_words_rev(words, out);
+}
+
+#[cfg(test)]
+pub(crate) fn rans16_encode_o0_scalar<const PB: u32>(
+    syms: &[u8],
+    norm: &[u16; 256],
+    words: &mut Vec<u16>,
+    out: &mut Vec<u8>,
+) {
     let n = syms.len();
     words.clear();
     words.reserve(n + 16);
@@ -465,6 +820,8 @@ pub(crate) fn rans16_encode_o0(syms: &[u8], enc_tbl: &[EncSym; 256], words: &mut
     let mut wp = w_start;
     let mut states = [RANS_L; 16];
     let mut i = n;
+    let mut enc_tbl = [EncSym::default(); 256];
+    build_enc_table_pb::<PB>(norm, &mut enc_tbl);
     unsafe {
         let sp = syms.as_ptr();
         while (i & 15) != 0 {
@@ -755,10 +1112,14 @@ pub(crate) fn rans16_decode_into<const PB: i32>(
 
 // ---------------------------------------------------------------- deterministic KL clustering
 
+/// 32-byte aligned column-major cluster cost table for AVX2 8-wide k-means.
+#[repr(C, align(32))]
+struct CostTable([[u32; 32]; 256]);
+
 /// Thread-local scratch for clustering (zero heap allocations per segment).
 struct ClusterScratch {
     chist: Box<[[u32; 256]; 32]>,
-    ccost_t: Box<[[u32; 32]; 256]>,
+    ccost_t: Box<CostTable>,
     f_o1: Box<[[u32; 256]; 32]>,
     f_cl: Box<[[u32; 256]; 32]>,
     f_o2: Box<[[u32; 256]; 32]>,
@@ -771,7 +1132,7 @@ impl ClusterScratch {
     fn new() -> ClusterScratch {
         ClusterScratch {
             chist: Box::new([[0u32; 256]; 32]),
-            ccost_t: Box::new([[0u32; 32]; 256]),
+            ccost_t: Box::new(CostTable([[0u32; 32]; 256])),
             f_o1: Box::new([[0u32; 256]; 32]),
             f_cl: Box::new([[0u32; 256]; 32]),
             f_o2: Box::new([[0u32; 256]; 32]),
@@ -782,12 +1143,187 @@ impl ClusterScratch {
     }
 }
 
+/// AVX2 8-wide k-means row assignment (`k in {4, 8, 16, 32}`): bit-identical to scalar `u32` wrap math.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn best_cluster_avx2(entries: &[(u8, u32)], ccost_t: &CostTable, k: usize, sh: u32) -> usize {
+    use std::arch::x86_64::*;
+    let base = ccost_t.0.as_ptr() as *const u32;
+    unsafe {
+        if k == 32 {
+            let mut c0 = _mm256_setzero_si256();
+            let mut c1 = _mm256_setzero_si256();
+            let mut c2 = _mm256_setzero_si256();
+            let mut c3 = _mm256_setzero_si256();
+            for &(c, v) in entries {
+                let vv = _mm256_set1_epi32((v >> sh) as i32);
+                let p = base.add((c as usize) * 32) as *const __m256i;
+                c0 = _mm256_add_epi32(c0, _mm256_mullo_epi32(vv, _mm256_load_si256(p)));
+                c1 = _mm256_add_epi32(c1, _mm256_mullo_epi32(vv, _mm256_load_si256(p.add(1))));
+                c2 = _mm256_add_epi32(c2, _mm256_mullo_epi32(vv, _mm256_load_si256(p.add(2))));
+                c3 = _mm256_add_epi32(c3, _mm256_mullo_epi32(vv, _mm256_load_si256(p.add(3))));
+            }
+            let mut costs = [0u32; 32];
+            let cp = costs.as_mut_ptr() as *mut __m256i;
+            _mm256_storeu_si256(cp, c0);
+            _mm256_storeu_si256(cp.add(1), c1);
+            _mm256_storeu_si256(cp.add(2), c2);
+            _mm256_storeu_si256(cp.add(3), c3);
+            let mut bcl = 0usize;
+            let mut bc = costs[0];
+            for cl in 1..32 {
+                if costs[cl] < bc {
+                    bc = costs[cl];
+                    bcl = cl;
+                }
+            }
+            bcl
+        } else if k == 16 {
+            let mut c0 = _mm256_setzero_si256();
+            let mut c1 = _mm256_setzero_si256();
+            for &(c, v) in entries {
+                let vv = _mm256_set1_epi32((v >> sh) as i32);
+                let p = base.add((c as usize) * 32) as *const __m256i;
+                c0 = _mm256_add_epi32(c0, _mm256_mullo_epi32(vv, _mm256_load_si256(p)));
+                c1 = _mm256_add_epi32(c1, _mm256_mullo_epi32(vv, _mm256_load_si256(p.add(1))));
+            }
+            let mut costs = [0u32; 16];
+            let cp = costs.as_mut_ptr() as *mut __m256i;
+            _mm256_storeu_si256(cp, c0);
+            _mm256_storeu_si256(cp.add(1), c1);
+            let mut bcl = 0usize;
+            let mut bc = costs[0];
+            for cl in 1..16 {
+                if costs[cl] < bc {
+                    bc = costs[cl];
+                    bcl = cl;
+                }
+            }
+            bcl
+        } else {
+            let mut c0 = _mm256_setzero_si256();
+            for &(c, v) in entries {
+                let vv = _mm256_set1_epi32((v >> sh) as i32);
+                let p = base.add((c as usize) * 32) as *const __m256i;
+                c0 = _mm256_add_epi32(c0, _mm256_mullo_epi32(vv, _mm256_load_si256(p)));
+            }
+            let mut costs = [0u32; 8];
+            _mm256_storeu_si256(costs.as_mut_ptr() as *mut __m256i, c0);
+            let mut bcl = 0usize;
+            let mut bc = costs[0];
+            for cl in 1..k {
+                if costs[cl] < bc {
+                    bc = costs[cl];
+                    bcl = cl;
+                }
+            }
+            bcl
+        }
+    }
+}
+
+fn best_cluster_scalar(entries: &[(u8, u32)], ccost_t: &CostTable, k: usize, sh: u32) -> usize {
+    let mut costs = [0u32; 32];
+    if sh == 0 {
+        for &(c, v) in entries {
+            let cc = &ccost_t.0[c as usize];
+            for cl in 0..k {
+                costs[cl] = costs[cl].wrapping_add(v.wrapping_mul(cc[cl]));
+            }
+        }
+    } else {
+        for &(c, v) in entries {
+            let vs = v >> sh;
+            let cc = &ccost_t.0[c as usize];
+            for cl in 0..k {
+                costs[cl] = costs[cl].wrapping_add(vs.wrapping_mul(cc[cl]));
+            }
+        }
+    }
+    let mut bcl = 0usize;
+    let mut bc = costs[0];
+    for cl in 1..k {
+        if costs[cl] < bc {
+            bc = costs[cl];
+            bcl = cl;
+        }
+    }
+    bcl
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_row_sparse_avx2(row: &[u32; 256], global_f: &mut [u32; 256], sparse: &mut Vec<(u8, u32)>) -> (u64, usize) {
+    use std::arch::x86_64::*;
+    let ptr = row.as_ptr();
+    let zero = _mm256_setzero_si256();
+    let mut s = 0u64;
+    let mut nz = 0usize;
+    let mut c = 0usize;
+    unsafe {
+        while c < 256 {
+            let v = _mm256_loadu_si256(ptr.add(c) as *const __m256i);
+            let z = _mm256_cmpeq_epi32(v, zero);
+            let mut m = (!_mm256_movemask_ps(_mm256_castsi256_ps(z))) & 0xFF;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let col = c + k;
+                let val = *ptr.add(col);
+                s += val as u64;
+                nz += 1;
+                *global_f.get_unchecked_mut(col) += val;
+                sparse.push((col as u8, val));
+            }
+            c += 8;
+        }
+    }
+    (s, nz)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1")]
+unsafe fn scan_row_sparse_u16_avx2(row: &[u16; 256], global_f: &mut [u32; 256], sparse: &mut Vec<(u8, u32)>) -> (u64, usize) {
+    use std::arch::x86_64::*;
+    let ptr = row.as_ptr();
+    let zero = _mm256_setzero_si256();
+    let mut s = 0u64;
+    let mut nz = 0usize;
+    let mut c = 0usize;
+    unsafe {
+        while c < 256 {
+            let v = _mm256_loadu_si256(ptr.add(c) as *const __m256i);
+            let z = _mm256_cmpeq_epi16(v, zero);
+            // Each nonzero u16 lane sets 2 adjacent bits; masking by 0x5555_5555 leaves 1 bit per lane!
+            let mut m = (!(_mm256_movemask_epi8(z) as u32)) & 0x5555_5555;
+            while m != 0 {
+                let k = (m.trailing_zeros() >> 1) as usize;
+                m &= m - 1;
+                let col = c + k;
+                let val = *ptr.add(col) as u32;
+                s += val as u64;
+                nz += 1;
+                *global_f.get_unchecked_mut(col) += val;
+                sparse.push((col as u8, val));
+            }
+            c += 16;
+        }
+    }
+    (s, nz)
+}
+
+enum BigramRef<'a> {
+    U16(&'a [[u16; 256]; 256]),
+    U32(&'a [[u32; 256]; 256]),
+}
+
 /// Clusters 256 previous-byte rows into `k` (<= 32) contexts if unbiased Order-1 entropy
-/// beats Order-0 by at least `min_gain_q12`. Computes row sums, unbiased Order-1 entropy,
-/// mutual-information seeding, and 2 vectorized column-major k-means iterations, returning
-/// the clustered histograms directly with zero heap allocations.
+/// beats Order-0 by at least `min_gain_q12`. Computes row sums, sparse nonzeros, unbiased
+/// Order-1 entropy, mutual-information seeding, and AVX2 column-major k-means iterations
+/// in a single scan over active `hist` rows (67% less memory traffic than 3-pass scanning).
 fn build_clusters_if_worth(
-    hist: &[[u32; 256]; 256],
+    hist: BigramRef<'_>,
+    used: &[u64; 4],
     k: usize,
     iters: usize,
     h_o0: u64,
@@ -795,7 +1331,7 @@ fn build_clusters_if_worth(
     map: &mut [u8; 256],
     out_hist: &mut [[u32; 256]; 32],
     chist: &mut [[u32; 256]; 32],
-    ccost_t: &mut [[u32; 32]; 256],
+    ccost_t: &mut CostTable,
     sparse: &mut Vec<(u8, u32)>,
 ) -> bool {
     debug_assert!(k <= 32);
@@ -805,37 +1341,87 @@ fn build_clusters_if_worth(
     let mut active_rows = [0u8; 256];
     let mut nr = 0usize;
     let mut h_o1_unbiased = 0u64;
+    let mut row_off = [0u32; 257];
+    let mut row_to_idx = [0u8; 256];
+    sparse.clear();
 
-    // Single pass over 256x256: computes row_sum, global_f, active_rows, AND unbiased Order-1 entropy!
-    for r in 0..256 {
-        let row = &hist[r];
-        let mut s = 0u64;
-        let mut nz = 0usize;
-        for c in 0..256 {
-            let v = row[c];
-            if v > 0 {
-                s += v as u64;
-                nz += 1;
-                global_f[c] += v;
-            }
-        }
-        row_sum[r] = s;
-        tot += s;
-        if s > 0 {
-            active_rows[nr] = r as u8;
-            nr += 1;
-            if nz > 1 {
-                let ls = log2_q12(s);
-                let mut hr = 0u64;
-                for &v in row {
-                    if v > 0 {
-                        hr += v as u64 * (ls - log2_q12(v as u64));
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    // Single pass over active rows only: collects `sparse`, `row_sum`, `global_f`, and unbiased O1 entropy!
+    for (w, &bits) in used.iter().enumerate() {
+        let mut b = bits;
+        while b != 0 {
+            let r = (w << 6) | b.trailing_zeros() as usize;
+            b &= b - 1;
+            let sp_start = sparse.len();
+            let (s, nz) = match hist {
+                BigramRef::U16(h16) => {
+                    let row = &h16[r];
+                    if use_avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe { scan_row_sparse_u16_avx2(row, &mut global_f, sparse) }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        unreachable!()
+                    } else {
+                        let mut s = 0u64;
+                        let mut nz = 0usize;
+                        for c in 0..256 {
+                            let v = row[c] as u32;
+                            if v > 0 {
+                                s += v as u64;
+                                nz += 1;
+                                global_f[c] += v;
+                                sparse.push((c as u8, v));
+                            }
+                        }
+                        (s, nz)
                     }
                 }
-                h_o1_unbiased += hr + (nz - 1) as u64 * MM_Q12;
+                BigramRef::U32(h32) => {
+                    let row = &h32[r];
+                    if use_avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe { scan_row_sparse_avx2(row, &mut global_f, sparse) }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        unreachable!()
+                    } else {
+                        let mut s = 0u64;
+                        let mut nz = 0usize;
+                        for c in 0..256 {
+                            let v = row[c];
+                            if v > 0 {
+                                s += v as u64;
+                                nz += 1;
+                                global_f[c] += v;
+                                sparse.push((c as u8, v));
+                            }
+                        }
+                        (s, nz)
+                    }
+                }
+            };
+            row_sum[r] = s;
+            tot += s;
+            if s > 0 {
+                row_off[nr] = sp_start as u32;
+                row_to_idx[r] = nr as u8;
+                active_rows[nr] = r as u8;
+                nr += 1;
+                if nz > 1 {
+                    let ls = log2_q12(s);
+                    let mut hr = 0u64;
+                    for &(_, v) in &sparse[sp_start..] {
+                        hr += v as u64 * (ls - log2_q12(v as u64));
+                    }
+                    h_o1_unbiased += hr + (nz - 1) as u64 * MM_Q12;
+                }
             }
         }
     }
+    row_off[nr] = sparse.len() as u32;
     if tot == 0 || k <= 1 || h_o0.saturating_sub(h_o1_unbiased) < min_gain_q12 {
         return false;
     }
@@ -852,32 +1438,20 @@ fn build_clusters_if_worth(
         }
     }
 
-    // Score each active row by bit gain and build compact sparse representation in one pass
+    // Score each active row directly from `sparse` (no second 256x256 scan!)
     let mut scores = [(0u64, 0u8); 256];
-    let mut row_off = [0u32; 257];
-    let mut row_to_idx = [0u8; 256];
-    sparse.clear();
     {
         for idx in 0..nr {
             let r = active_rows[idx] as usize;
-            row_to_idx[r] = idx as u8;
-            let row = &hist[r];
             let rs = row_sum[r];
             let lr = log2_q12(rs);
             let mut gain = 0i64;
-            row_off[idx] = sparse.len() as u32;
-            for &ca in &active_cols[..nc] {
-                let c = ca as usize;
-                let v = row[c];
-                if v > 0 {
-                    sparse.push((ca, v));
-                    let diff = log_global[c] as i64 - (lr - log2_q12(v as u64)) as i64;
-                    gain += v as i64 * diff;
-                }
+            for &(ca, v) in &sparse[row_off[idx] as usize..row_off[idx + 1] as usize] {
+                let diff = log_global[ca as usize] as i64 - (lr - log2_q12(v as u64)) as i64;
+                gain += v as i64 * diff;
             }
             scores[idx] = (gain.max(0) as u64, r as u8);
         }
-        row_off[nr] = sparse.len() as u32;
 
         // Sort active rows descending by (score, row) deterministically
         for i in 1..nr {
@@ -890,7 +1464,7 @@ fn build_clusters_if_worth(
             scores[j] = x;
         }
 
-        // Seed centroids from `sparse` (NOT 256x256 dense scan!)
+        // Seed centroids from `sparse`
         for cl in 0..k {
             chist[cl].fill(0);
         }
@@ -918,7 +1492,7 @@ fn build_clusters_if_worth(
                 for &ca in &active_cols[..nc] {
                     let c = ca as usize;
                     let num = chist[cl][c] as u64 * 2 + 1;
-                    ccost_t[c][cl] = ((ld - log2_q12(num)) >> 6) as u32;
+                    ccost_t.0[c][cl] = ((ld - log2_q12(num)) >> 6) as u32;
                 }
                 out_hist[cl].fill(0);
                 next_csum[cl] = 0;
@@ -927,88 +1501,14 @@ fn build_clusters_if_worth(
                 let r = active_rows[idx] as usize;
                 let entries = &sparse[row_off[idx] as usize..row_off[idx + 1] as usize];
                 let rs = row_sum[r];
-                let sh = if rs > 1_000_000 { 4 } else { 0 };
-                let best_cl = if k == 32 {
-                    let mut costs = [0u32; 32];
-                    if sh == 0 {
-                        for &(c, v) in entries {
-                            let cc = &ccost_t[c as usize];
-                            for cl in 0..32 {
-                                costs[cl] = costs[cl].wrapping_add(v.wrapping_mul(cc[cl]));
-                            }
-                        }
-                    } else {
-                        for &(c, v) in entries {
-                            let vs = v >> sh;
-                            let cc = &ccost_t[c as usize];
-                            for cl in 0..32 {
-                                costs[cl] = costs[cl].wrapping_add(vs.wrapping_mul(cc[cl]));
-                            }
-                        }
-                    }
-                    let mut bcl = 0usize;
-                    let mut bc = costs[0];
-                    for cl in 1..32 {
-                        if costs[cl] < bc {
-                            bc = costs[cl];
-                            bcl = cl;
-                        }
-                    }
-                    bcl
-                } else if k == 16 {
-                    let mut costs = [0u32; 16];
-                    if sh == 0 {
-                        for &(c, v) in entries {
-                            let cc = &ccost_t[c as usize];
-                            for cl in 0..16 {
-                                costs[cl] = costs[cl].wrapping_add(v.wrapping_mul(cc[cl]));
-                            }
-                        }
-                    } else {
-                        for &(c, v) in entries {
-                            let vs = v >> sh;
-                            let cc = &ccost_t[c as usize];
-                            for cl in 0..16 {
-                                costs[cl] = costs[cl].wrapping_add(vs.wrapping_mul(cc[cl]));
-                            }
-                        }
-                    }
-                    let mut bcl = 0usize;
-                    let mut bc = costs[0];
-                    for cl in 1..16 {
-                        if costs[cl] < bc {
-                            bc = costs[cl];
-                            bcl = cl;
-                        }
-                    }
-                    bcl
+                let sh = if rs > 1_000_000 { 4u32 } else { 0u32 };
+                let best_cl = if use_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe { best_cluster_avx2(entries, ccost_t, k, sh) }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    unreachable!()
                 } else {
-                    let mut costs = [0u32; 8];
-                    if sh == 0 {
-                        for &(c, v) in entries {
-                            let cc = &ccost_t[c as usize];
-                            for cl in 0..8 {
-                                costs[cl] = costs[cl].wrapping_add(v.wrapping_mul(cc[cl]));
-                            }
-                        }
-                    } else {
-                        for &(c, v) in entries {
-                            let vs = v >> sh;
-                            let cc = &ccost_t[c as usize];
-                            for cl in 0..8 {
-                                costs[cl] = costs[cl].wrapping_add(vs.wrapping_mul(cc[cl]));
-                            }
-                        }
-                    }
-                    let mut bcl = 0usize;
-                    let mut bc = costs[0];
-                    for cl in 1..k {
-                        if costs[cl] < bc {
-                            bc = costs[cl];
-                            bcl = cl;
-                        }
-                    }
-                    bcl
+                    best_cluster_scalar(entries, ccost_t, k, sh)
                 };
                 map[r] = best_cl as u8;
                 next_csum[best_cl] += rs;
@@ -1120,9 +1620,10 @@ impl SegStats {
     }
 }
 
-/// Encodes all literals of a block (`s[start..]`, sequences `seqs`) into a byte vector.
+/// Encodes all literals of a block (`s[start..]`, sequences `seqs`) into `out` (cleared first).
 /// If `packed` is true (known incompressible block), emits one raw segment at memcpy speed.
-pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8> {
+pub fn encode_lits_into(s: &[u8], start: usize, seqs: &[Seq], packed: bool, out: &mut Vec<u8>) {
+    out.clear();
     let n = s.len() - start;
     // Count total literals
     let mut total_lits = 0usize;
@@ -1134,16 +1635,15 @@ pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8
     total_lits += n - pos;
 
     if total_lits == 0 {
-        let mut out = Vec::with_capacity(4);
-        write_varint(&mut out, 0); // 0 segments
-        return out;
+        write_varint(out, 0); // 0 segments
+        return;
     }
 
     if packed {
         // Fast path for incompressible blocks: one RAW segment, straight memcpy
-        let mut out = Vec::with_capacity(total_lits + 16);
-        write_varint(&mut out, 1); // 1 segment
-        write_varint(&mut out, total_lits as u64);
+        out.reserve(total_lits + 16);
+        write_varint(out, 1); // 1 segment
+        write_varint(out, total_lits as u64);
         out.push(MODE_RAW);
         let mut ol = 0usize;
         for q in seqs {
@@ -1156,7 +1656,7 @@ pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8
         if ol < n {
             out.extend_from_slice(&s[start + ol..start + n]);
         }
-        return out;
+        return;
     }
 
     // Stream one segment at a time so `RECS` (~1.2 MB) and `WORDS` (~600 KB) stay hot in
@@ -1178,8 +1678,8 @@ pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8
     let max_seg_len = total_lits.div_ceil(n_segs);
     let rec_prev2 = max_seg_len >= 65_536;
     let (try_s2, try_s4) = probe_stride(&s[start..start + n]);
-    let mut out = Vec::with_capacity(total_lits + 4096);
-    write_varint(&mut out, n_segs as u64);
+    out.reserve(total_lits + 4096);
+    write_varint(out, n_segs as u64);
 
     RECS.with(|rc| {
         WORDS.with(|wb| {
@@ -1235,7 +1735,7 @@ pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8
                 let p2_sl: &[u8] = if rec_prev2 { prev2 } else { &[] };
                 let s2_sl: &[u8] = if try_s2 { stride2 } else { &[] };
                 let s4_sl: &[u8] = if try_s4 { stride4 } else { &[] };
-                encode_segment(recs, p2_sl, s2_sl, s4_sl, stats, &mut words, &mut out);
+                encode_segment(recs, p2_sl, s2_sl, s4_sl, stats, &mut words, out);
                 *seg += 1;
                 *seg_k = 0;
                 if *seg < n_segs {
@@ -1365,6 +1865,34 @@ pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8
                             }
                             if q < end_j {
                                 stats.n_raw_after_d += end_j - q;
+                                // 4-way unrolled raw literal ingest for long runs (dds-bc7/bc1/bsa)
+                                while q + 4 <= end_j {
+                                    let p0 = ol + q;
+                                    let b_prev = *sp.add(base + q - 1);
+                                    let w = (sp.add(base + q) as *const u32).read_unaligned().to_le();
+                                    let r0 = w as u8;
+                                    let r1 = (w >> 8) as u8;
+                                    let r2 = (w >> 16) as u8;
+                                    let r3 = (w >> 24) as u8;
+                                    let pos0 = p0 & 3;
+                                    let pos1 = (p0 + 1) & 3;
+                                    let pos2 = (p0 + 2) & 3;
+                                    let pos3 = (p0 + 3) & 3;
+                                    *stats.f_p4_nd0.get_unchecked_mut((pos0 << 2) | (b_prev >> 6) as usize).get_unchecked_mut(r0 as usize) += 1;
+                                    *stats.f_p4_nd0.get_unchecked_mut((pos1 << 2) | (r0 >> 6) as usize).get_unchecked_mut(r1 as usize) += 1;
+                                    *stats.f_p4_nd0.get_unchecked_mut((pos2 << 2) | (r1 >> 6) as usize).get_unchecked_mut(r2 as usize) += 1;
+                                    *stats.f_p4_nd0.get_unchecked_mut((pos3 << 2) | (r2 >> 6) as usize).get_unchecked_mut(r3 as usize) += 1;
+                                    *stats.f_raw0.get_unchecked_mut(r0 as usize) += 1;
+                                    *stats.f_raw0.get_unchecked_mut(r1 as usize) += 1;
+                                    *stats.f_raw0.get_unchecked_mut(r2 as usize) += 1;
+                                    *stats.f_raw0.get_unchecked_mut(r3 as usize) += 1;
+                                    rp.add(seg_k).write(LitRec { raw: r0, prev: b_prev, delta: 0, meta: (KIND_RAW << 2) | pos0 as u8 });
+                                    rp.add(seg_k + 1).write(LitRec { raw: r1, prev: r0, delta: 0, meta: (KIND_RAW << 2) | pos1 as u8 });
+                                    rp.add(seg_k + 2).write(LitRec { raw: r2, prev: r1, delta: 0, meta: (KIND_RAW << 2) | pos2 as u8 });
+                                    rp.add(seg_k + 3).write(LitRec { raw: r3, prev: r2, delta: 0, meta: (KIND_RAW << 2) | pos3 as u8 });
+                                    seg_k += 4;
+                                    q += 4;
+                                }
                                 while q < end_j {
                                     let p = ol + q;
                                     let raw = *sp.add(base + q);
@@ -1437,6 +1965,12 @@ pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8
             STATS.with(|sb| *sb.borrow_mut() = Some(stats));
         });
     });
+}
+
+#[cfg(test)]
+pub fn encode_lits(s: &[u8], start: usize, seqs: &[Seq], packed: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_lits_into(s, start, seqs, packed, &mut out);
     out
 }
 
@@ -1451,6 +1985,8 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
     }
 
     thread_local! {
+        static BIGRAM16: std::cell::RefCell<Option<Box<[[u16; 256]; 256]>>> = const { std::cell::RefCell::new(None) };
+        static BIGRAM2_16: std::cell::RefCell<Option<Box<[[u16; 256]; 256]>>> = const { std::cell::RefCell::new(None) };
         static BIGRAM: std::cell::RefCell<Option<Box<[[u32; 256]; 256]>>> = const { std::cell::RefCell::new(None) };
         static BIGRAM2: std::cell::RefCell<Option<Box<[[u32; 256]; 256]>>> = const { std::cell::RefCell::new(None) };
         static SCRATCH: std::cell::RefCell<Option<ClusterScratch>> = const { std::cell::RefCell::new(None) };
@@ -1540,31 +2076,74 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
     let mut map_o2_2 = [0u8; 256];
     let mut cost_o2 = u64::MAX;
 
-    let mut hist_opt: Option<Box<[[u32; 256]; 256]>> = None;
+    enum HeldBigram {
+        None,
+        U16(Box<[[u16; 256]; 256]>),
+        U32(Box<[[u32; 256]; 256]>),
+    }
+    let fits_u16 = f_o0.iter().all(|&c| c <= u16::MAX as u32);
+    let mut hist_opt = HeldBigram::None;
     let mut used = [0u64; 4];
 
     if o1_k > 1 {
-        let mut hist = BIGRAM.with(|b| b.borrow_mut().take()).unwrap_or_else(|| Box::new([[0u32; 256]; 256]));
-        // Track touched rows so only active rows (~80 on text) are zeroed after clustering instead of all 256 KB
-        for r in recs.iter() {
-            let p = r.prev as usize;
-            used[p >> 6] |= 1u64 << (p & 63);
-            unsafe { *hist.get_unchecked_mut(p).get_unchecked_mut(r.raw as usize) += 1 };
-        }
         let min_gain = ((m as u64) << 12) / 16;
         let map_bits = if o1_k <= 16 { 1024u64 } else { 2048u64 };
-        if build_clusters_if_worth(
-            &hist,
-            o1_k,
-            2,
-            h_o0,
-            min_gain,
-            &mut map_o1,
-            &mut sc.f_cl,
-            &mut sc.chist,
-            &mut sc.ccost_t,
-            &mut sc.sparse,
-        ) {
+        let rp = recs.as_ptr();
+        let clustered = if fits_u16 {
+            // Half-size 128 KiB u16 bigram table (fits in L2, 2x faster AVX2 sparse scan & zeroing)
+            let mut h16 = BIGRAM16.with(|b| b.borrow_mut().take()).unwrap_or_else(|| Box::new([[0u16; 256]; 256]));
+            let hp = h16.as_mut_ptr() as *mut u16;
+            unsafe {
+                for i in 0..m {
+                    let r = *rp.add(i);
+                    let p = r.prev as usize;
+                    used[p >> 6] |= 1u64 << (p & 63);
+                    *hp.add((p << 8) | r.raw as usize) += 1;
+                }
+            }
+            let ok = build_clusters_if_worth(
+                BigramRef::U16(&h16),
+                &used,
+                o1_k,
+                2,
+                h_o0,
+                min_gain,
+                &mut map_o1,
+                &mut sc.f_cl,
+                &mut sc.chist,
+                &mut sc.ccost_t,
+                &mut sc.sparse,
+            );
+            hist_opt = HeldBigram::U16(h16);
+            ok
+        } else {
+            let mut hist = BIGRAM.with(|b| b.borrow_mut().take()).unwrap_or_else(|| Box::new([[0u32; 256]; 256]));
+            let hp = hist.as_mut_ptr() as *mut u32;
+            unsafe {
+                for i in 0..m {
+                    let r = *rp.add(i);
+                    let p = r.prev as usize;
+                    used[p >> 6] |= 1u64 << (p & 63);
+                    *hp.add((p << 8) | r.raw as usize) += 1;
+                }
+            }
+            let ok = build_clusters_if_worth(
+                BigramRef::U32(&hist),
+                &used,
+                o1_k,
+                2,
+                h_o0,
+                min_gain,
+                &mut map_o1,
+                &mut sc.f_cl,
+                &mut sc.chist,
+                &mut sc.ccost_t,
+                &mut sc.sparse,
+            );
+            hist_opt = HeldBigram::U32(hist);
+            ok
+        };
+        if clustered {
             let mut h = 0u64;
             let mut nz = 0usize;
             for cl in 0..o1_k {
@@ -1579,7 +2158,6 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 std::mem::swap(&mut sc.f_o1, &mut sc.f_cl);
             }
         }
-        hist_opt = Some(hist);
     }
 
     // Estimate DELTA mode (`d0[pos&3]` + `d1[c1]` + raw reusing `map_o1` when clustered)
@@ -1635,7 +2213,7 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
         u64::MAX
     };
 
-    if let Some(mut hist) = hist_opt {
+    if !matches!(hist_opt, HeldBigram::None) {
         // Clustered Order-2 (4 prev2 x 8 prev1 = 32 contexts) on large strongly Order-1 segments,
         // skipped when DELTA/POS4_DELTA already beats ORDER1 by more than 5%.
         let best_d = cost_delta.min(cost_p4_delta);
@@ -1645,12 +2223,18 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
             && cost_o1 < cost_o0_single
             && (cost_o1 as u128) * 100 <= (best_d as u128) * 105
         {
+            let href = match &hist_opt {
+                HeldBigram::U16(h) => BigramRef::U16(h),
+                HeldBigram::U32(h) => BigramRef::U32(h),
+                HeldBigram::None => unreachable!(),
+            };
             let ok1 = if o1_used_k == 8 {
                 map_o2_1 = map_o1;
                 true
             } else {
                 build_clusters_if_worth(
-                    &hist,
+                    href,
+                    &used,
                     8,
                     1,
                     h_o0,
@@ -1663,41 +2247,103 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 )
             };
             if ok1 {
-                let mut hist2 = BIGRAM2.with(|b| b.borrow_mut().take()).unwrap_or_else(|| Box::new([[0u32; 256]; 256]));
+                let rp = recs.as_ptr();
+                let pp = prev2.as_ptr();
                 let mut used2 = [0u64; 4];
-                for (r, &p2) in recs.iter().zip(prev2.iter()) {
-                    let pi = p2 as usize;
-                    used2[pi >> 6] |= 1u64 << (pi & 63);
-                    unsafe { *hist2.get_unchecked_mut(pi).get_unchecked_mut(r.raw as usize) += 1 };
-                }
-                let ok2 = build_clusters_if_worth(
-                    &hist2,
-                    4,
-                    1,
-                    h_o0,
-                    0,
-                    &mut map_o2_2,
-                    &mut sc.f_tmp,
-                    &mut sc.chist,
-                    &mut sc.ccost_t,
-                    &mut sc.sparse,
-                );
-                for (w, &bits) in used2.iter().enumerate() {
-                    let mut b = bits;
-                    while b != 0 {
-                        let r = (w << 6) | b.trailing_zeros() as usize;
-                        hist2[r].fill(0);
-                        b &= b - 1;
+                let ok2 = if fits_u16 {
+                    let mut h2 = BIGRAM2_16.with(|b| b.borrow_mut().take()).unwrap_or_else(|| Box::new([[0u16; 256]; 256]));
+                    let hp = h2.as_mut_ptr() as *mut u16;
+                    unsafe {
+                        for i in 0..m {
+                            let pi = *pp.add(i) as usize;
+                            used2[pi >> 6] |= 1u64 << (pi & 63);
+                            *hp.add((pi << 8) | (*rp.add(i)).raw as usize) += 1;
+                        }
                     }
-                }
-                BIGRAM2.with(|b| *b.borrow_mut() = Some(hist2));
+                    let ok = build_clusters_if_worth(
+                        BigramRef::U16(&h2),
+                        &used2,
+                        4,
+                        1,
+                        h_o0,
+                        0,
+                        &mut map_o2_2,
+                        &mut sc.f_tmp,
+                        &mut sc.chist,
+                        &mut sc.ccost_t,
+                        &mut sc.sparse,
+                    );
+                    for (w, &bits) in used2.iter().enumerate() {
+                        let mut b = bits;
+                        while b != 0 {
+                            let r = (w << 6) | b.trailing_zeros() as usize;
+                            h2[r].fill(0);
+                            b &= b - 1;
+                        }
+                    }
+                    BIGRAM2_16.with(|b| *b.borrow_mut() = Some(h2));
+                    ok
+                } else {
+                    let mut hist2 = BIGRAM2.with(|b| b.borrow_mut().take()).unwrap_or_else(|| Box::new([[0u32; 256]; 256]));
+                    let hp = hist2.as_mut_ptr() as *mut u32;
+                    unsafe {
+                        for i in 0..m {
+                            let pi = *pp.add(i) as usize;
+                            used2[pi >> 6] |= 1u64 << (pi & 63);
+                            *hp.add((pi << 8) | (*rp.add(i)).raw as usize) += 1;
+                        }
+                    }
+                    let ok = build_clusters_if_worth(
+                        BigramRef::U32(&hist2),
+                        &used2,
+                        4,
+                        1,
+                        h_o0,
+                        0,
+                        &mut map_o2_2,
+                        &mut sc.f_tmp,
+                        &mut sc.chist,
+                        &mut sc.ccost_t,
+                        &mut sc.sparse,
+                    );
+                    for (w, &bits) in used2.iter().enumerate() {
+                        let mut b = bits;
+                        while b != 0 {
+                            let r = (w << 6) | b.trailing_zeros() as usize;
+                            hist2[r].fill(0);
+                            b &= b - 1;
+                        }
+                    }
+                    BIGRAM2.with(|b| *b.borrow_mut() = Some(hist2));
+                    ok
+                };
                 if ok2 {
                     for cl in 0..32 {
                         sc.f_o2[cl].fill(0);
                     }
-                    for (r, &p2) in recs.iter().zip(prev2.iter()) {
-                        let cl = ((map_o2_2[p2 as usize] as usize) << 3) | (map_o2_1[r.prev as usize] as usize);
-                        unsafe { *sc.f_o2.get_unchecked_mut(cl).get_unchecked_mut(r.raw as usize) += 1 };
+                    unsafe {
+                        let mut i = 0usize;
+                        while i + 4 <= m {
+                            let r0 = *rp.add(i);
+                            let r1 = *rp.add(i + 1);
+                            let r2 = *rp.add(i + 2);
+                            let r3 = *rp.add(i + 3);
+                            let c0 = ((*map_o2_2.get_unchecked(*pp.add(i) as usize) as usize) << 3) | (*map_o2_1.get_unchecked(r0.prev as usize) as usize);
+                            let c1 = ((*map_o2_2.get_unchecked(*pp.add(i + 1) as usize) as usize) << 3) | (*map_o2_1.get_unchecked(r1.prev as usize) as usize);
+                            let c2 = ((*map_o2_2.get_unchecked(*pp.add(i + 2) as usize) as usize) << 3) | (*map_o2_1.get_unchecked(r2.prev as usize) as usize);
+                            let c3 = ((*map_o2_2.get_unchecked(*pp.add(i + 3) as usize) as usize) << 3) | (*map_o2_1.get_unchecked(r3.prev as usize) as usize);
+                            *sc.f_o2.get_unchecked_mut(c0).get_unchecked_mut(r0.raw as usize) += 1;
+                            *sc.f_o2.get_unchecked_mut(c1).get_unchecked_mut(r1.raw as usize) += 1;
+                            *sc.f_o2.get_unchecked_mut(c2).get_unchecked_mut(r2.raw as usize) += 1;
+                            *sc.f_o2.get_unchecked_mut(c3).get_unchecked_mut(r3.raw as usize) += 1;
+                            i += 4;
+                        }
+                        while i < m {
+                            let r = *rp.add(i);
+                            let cl = ((*map_o2_2.get_unchecked(*pp.add(i) as usize) as usize) << 3) | (*map_o2_1.get_unchecked(r.prev as usize) as usize);
+                            *sc.f_o2.get_unchecked_mut(cl).get_unchecked_mut(r.raw as usize) += 1;
+                            i += 1;
+                        }
                     }
                     let mut h = 0u64;
                     let mut nz = 0usize;
@@ -1710,15 +2356,31 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 }
             }
         }
-        for (w, &bits) in used.iter().enumerate() {
-            let mut b = bits;
-            while b != 0 {
-                let r = (w << 6) | b.trailing_zeros() as usize;
-                hist[r].fill(0);
-                b &= b - 1;
+        match hist_opt {
+            HeldBigram::U16(mut h16) => {
+                for (w, &bits) in used.iter().enumerate() {
+                    let mut b = bits;
+                    while b != 0 {
+                        let r = (w << 6) | b.trailing_zeros() as usize;
+                        h16[r].fill(0);
+                        b &= b - 1;
+                    }
+                }
+                BIGRAM16.with(|b| *b.borrow_mut() = Some(h16));
             }
+            HeldBigram::U32(mut hist) => {
+                for (w, &bits) in used.iter().enumerate() {
+                    let mut b = bits;
+                    while b != 0 {
+                        let r = (w << 6) | b.trailing_zeros() as usize;
+                        hist[r].fill(0);
+                        b &= b - 1;
+                    }
+                }
+                BIGRAM.with(|b| *b.borrow_mut() = Some(hist));
+            }
+            HeldBigram::None => {}
         }
-        BIGRAM.with(|b| *b.borrow_mut() = Some(hist));
     }
 
     // Sample-gated STRIDE2 / STRIDE4 byte-delta modes
@@ -1836,8 +2498,6 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
     words.reserve(m + 2);
     let w_start = words.as_mut_ptr();
     let mut wp = w_start;
-    let mut s0 = RANS_L;
-    let mut s1 = RANS_L;
 
     out.push(best_mode);
     match best_mode {
@@ -1850,53 +2510,6 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 let norm = normalize_11(&f_o1[cl]);
                 write_table(out, &norm);
                 build_enc_table(&norm, &mut enc_tbls[cl]);
-            }
-            unsafe {
-                let mut i = m;
-                if o1_used_k == 1 {
-                    let t0 = &enc_tbls[0];
-                    if i & 1 == 1 {
-                        i -= 1;
-                        s0 = rans_put_raw(s0, t0.get_unchecked(recs.get_unchecked(i).raw as usize), &mut wp);
-                    }
-                    while i >= 2 {
-                        i -= 2;
-                        let r1 = recs.get_unchecked(i + 1);
-                        let r0 = recs.get_unchecked(i);
-                        let (ns1, ns0) = rans_put_pair(
-                            s1,
-                            t0.get_unchecked(r1.raw as usize),
-                            s0,
-                            t0.get_unchecked(r0.raw as usize),
-                            &mut wp,
-                        );
-                        s1 = ns1;
-                        s0 = ns0;
-                    }
-                } else {
-                    if i & 1 == 1 {
-                        i -= 1;
-                        let r = recs.get_unchecked(i);
-                        let c = *map_o1.get_unchecked(r.prev as usize) as usize;
-                        s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(r.raw as usize), &mut wp);
-                    }
-                    while i >= 2 {
-                        i -= 2;
-                        let r1 = recs.get_unchecked(i + 1);
-                        let r0 = recs.get_unchecked(i);
-                        let c1 = *map_o1.get_unchecked(r1.prev as usize) as usize;
-                        let c0 = *map_o1.get_unchecked(r0.prev as usize) as usize;
-                        let (ns1, ns0) = rans_put_pair(
-                            s1,
-                            enc_tbls.get_unchecked(c1).get_unchecked(r1.raw as usize),
-                            s0,
-                            enc_tbls.get_unchecked(c0).get_unchecked(r0.raw as usize),
-                            &mut wp,
-                        );
-                        s1 = ns1;
-                        s0 = ns0;
-                    }
-                }
             }
         }
         MODE_DELTA => {
@@ -1922,70 +2535,12 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
             if dr_used_k == 1 {
                 map_o1 = [0u8; 256];
             }
-            {
-                let get_cs = |r: &LitRec| -> (usize, usize) {
-                    let is_raw = (r.meta & 8) != 0;
-                    let is_d1 = (r.meta & 4) != 0;
-                    let d_ctx = if is_d1 { 4 + (r.meta >> 4) as usize } else { (r.meta & 3) as usize };
-                    let r_ctx = 8 + unsafe { *map_o1.get_unchecked(r.prev as usize) as usize };
-                    let c = if is_raw { r_ctx } else { d_ctx };
-                    let sym = if is_raw { r.raw as usize } else { r.delta as usize };
-                    (c, sym)
-                };
-                unsafe {
-                    let mut i = m;
-                    if i & 1 == 1 {
-                        i -= 1;
-                        let (c, sym) = get_cs(recs.get_unchecked(i));
-                        s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), &mut wp);
-                    }
-                    while i >= 2 {
-                        i -= 2;
-                        let (c1, sym1) = get_cs(recs.get_unchecked(i + 1));
-                        let (c0, sym0) = get_cs(recs.get_unchecked(i));
-                        let (ns1, ns0) = rans_put_pair(
-                            s1,
-                            enc_tbls.get_unchecked(c1).get_unchecked(sym1),
-                            s0,
-                            enc_tbls.get_unchecked(c0).get_unchecked(sym0),
-                            &mut wp,
-                        );
-                        s1 = ns1;
-                        s0 = ns0;
-                    }
-                }
-            }
         }
         MODE_POS4_RAW => {
             for c in 0..16 {
                 let norm = normalize_11(&f_p4[c]);
                 write_table(out, &norm);
                 build_enc_table(&norm, &mut enc_tbls[c]);
-            }
-            unsafe {
-                let mut i = m;
-                if i & 1 == 1 {
-                    i -= 1;
-                    let r = recs.get_unchecked(i);
-                    let c = (((r.meta & 3) << 2) | (r.prev >> 6)) as usize;
-                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(r.raw as usize), &mut wp);
-                }
-                while i >= 2 {
-                    i -= 2;
-                    let r1 = recs.get_unchecked(i + 1);
-                    let r0 = recs.get_unchecked(i);
-                    let c1 = (((r1.meta & 3) << 2) | (r1.prev >> 6)) as usize;
-                    let c0 = (((r0.meta & 3) << 2) | (r0.prev >> 6)) as usize;
-                    let (ns1, ns0) = rans_put_pair(
-                        s1,
-                        enc_tbls.get_unchecked(c1).get_unchecked(r1.raw as usize),
-                        s0,
-                        enc_tbls.get_unchecked(c0).get_unchecked(r0.raw as usize),
-                        &mut wp,
-                    );
-                    s1 = ns1;
-                    s0 = ns0;
-                }
             }
         }
         MODE_POS4_DELTA => {
@@ -1999,36 +2554,6 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 write_table(out, &norm);
                 build_enc_table(&norm, &mut enc_tbls[4 + c]);
             }
-            let get_cs = |r: &LitRec| -> (usize, usize) {
-                let is_d0 = (r.meta & 12) == 0;
-                let d_ctx = (r.meta & 3) as usize;
-                let p4_ctx = 4 + (((r.meta & 3) << 2) | (r.prev >> 6)) as usize;
-                let c = if is_d0 { d_ctx } else { p4_ctx };
-                let sym = if is_d0 { r.delta as usize } else { r.raw as usize };
-                (c, sym)
-            };
-            unsafe {
-                let mut i = m;
-                if i & 1 == 1 {
-                    i -= 1;
-                    let (c, sym) = get_cs(recs.get_unchecked(i));
-                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), &mut wp);
-                }
-                while i >= 2 {
-                    i -= 2;
-                    let (c1, sym1) = get_cs(recs.get_unchecked(i + 1));
-                    let (c0, sym0) = get_cs(recs.get_unchecked(i));
-                    let (ns1, ns0) = rans_put_pair(
-                        s1,
-                        enc_tbls.get_unchecked(c1).get_unchecked(sym1),
-                        s0,
-                        enc_tbls.get_unchecked(c0).get_unchecked(sym0),
-                        &mut wp,
-                    );
-                    s1 = ns1;
-                    s0 = ns0;
-                }
-            }
         }
         MODE_ORDER2 => {
             write_ctx_map(out, &map_o2_1, 8);
@@ -2040,14 +2565,223 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                 write_table(out, &norm);
                 build_enc_table(&norm, &mut enc_tbls[cl]);
             }
+        }
+        MODE_STRIDE2 => {
+            for c in 0..2 {
+                let norm = normalize_11(&f_s2[c]);
+                write_table(out, &norm);
+                build_enc_table(&norm, &mut enc_tbls[c]);
+            }
+        }
+        MODE_STRIDE4 => {
+            for c in 0..4 {
+                let norm = normalize_11(&f_s4[c]);
+                write_table(out, &norm);
+                build_enc_table(&norm, &mut enc_tbls[c]);
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let (s0, s1) = {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("bmi2") {
             unsafe {
+                encode_seg_bmi2(
+                    best_mode, o1_used_k, recs, prev2, stride2, stride4, &map_o1, &map_o2_1, &map_o2_2, &enc_tbls, &mut wp,
+                )
+            }
+        } else {
+            unsafe {
+                encode_seg_body(
+                    best_mode, o1_used_k, recs, prev2, stride2, stride4, &map_o1, &map_o2_1, &map_o2_2, &enc_tbls, &mut wp,
+                )
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe {
+            encode_seg_body(
+                best_mode, o1_used_k, recs, prev2, stride2, stride4, &map_o1, &map_o2_1, &map_o2_2, &enc_tbls, &mut wp,
+            )
+        }
+    };
+
+    let n_words = unsafe { wp.offset_from(w_start) as usize };
+    unsafe { words.set_len(n_words) };
+    // Emit header length, initial states (s0, s1), and words in reverse (forward decode order)
+    ENC_TBLS.with(|b| *b.borrow_mut() = Some(enc_tbls));
+    SCRATCH.with(|s| *s.borrow_mut() = Some(sc));
+    let stream_bytes = 8 + n_words * 2;
+    write_varint(out, stream_bytes as u64);
+    out.reserve(stream_bytes);
+    out.extend_from_slice(&s0.to_le_bytes());
+    out.extend_from_slice(&s1.to_le_bytes());
+    append_words_rev(&words, out);
+}
+
+/// BMI2-accelerated (`mulx` non-flag-clobbering dual 128-bit multiplies!) 2-state literal
+/// encoder inner loop. Identical arithmetic to the portable scalar version.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_seg_body(
+    best_mode: u8,
+    o1_used_k: usize,
+    recs: &[LitRec],
+    prev2: &[u8],
+    stride2: &[u8],
+    stride4: &[u8],
+    map_o1: &[u8; 256],
+    map_o2_1: &[u8; 256],
+    map_o2_2: &[u8; 256],
+    enc_tbls: &[[EncSym; 256]; 40],
+    wp: &mut *mut u16,
+) -> (u32, u32) {
+    let m = recs.len();
+    let mut s0 = RANS_L;
+    let mut s1 = RANS_L;
+    unsafe {
+        match best_mode {
+            MODE_ORDER1 => {
+                let mut i = m;
+                if o1_used_k == 1 {
+                    let t0 = &enc_tbls[0];
+                    if i & 1 == 1 {
+                        i -= 1;
+                        s0 = rans_put_raw(s0, t0.get_unchecked(recs.get_unchecked(i).raw as usize), wp);
+                    }
+                    while i >= 2 {
+                        i -= 2;
+                        let r1 = recs.get_unchecked(i + 1);
+                        let r0 = recs.get_unchecked(i);
+                        let (ns1, ns0) = rans_put_pair(
+                            s1,
+                            t0.get_unchecked(r1.raw as usize),
+                            s0,
+                            t0.get_unchecked(r0.raw as usize),
+                            wp,
+                        );
+                        s1 = ns1;
+                        s0 = ns0;
+                    }
+                } else {
+                    if i & 1 == 1 {
+                        i -= 1;
+                        let r = recs.get_unchecked(i);
+                        let c = *map_o1.get_unchecked(r.prev as usize) as usize;
+                        s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(r.raw as usize), wp);
+                    }
+                    while i >= 2 {
+                        i -= 2;
+                        let r1 = recs.get_unchecked(i + 1);
+                        let r0 = recs.get_unchecked(i);
+                        let c1 = *map_o1.get_unchecked(r1.prev as usize) as usize;
+                        let c0 = *map_o1.get_unchecked(r0.prev as usize) as usize;
+                        let (ns1, ns0) = rans_put_pair(
+                            s1,
+                            enc_tbls.get_unchecked(c1).get_unchecked(r1.raw as usize),
+                            s0,
+                            enc_tbls.get_unchecked(c0).get_unchecked(r0.raw as usize),
+                            wp,
+                        );
+                        s1 = ns1;
+                        s0 = ns0;
+                    }
+                }
+            }
+            MODE_DELTA => {
+                let get_cs = |r: &LitRec| -> (usize, usize) {
+                    let is_raw = (r.meta & 8) != 0;
+                    let is_d1 = (r.meta & 4) != 0;
+                    let d_ctx = if is_d1 { 4 + (r.meta >> 4) as usize } else { (r.meta & 3) as usize };
+                    let r_ctx = 8 + *map_o1.get_unchecked(r.prev as usize) as usize;
+                    let c = if is_raw { r_ctx } else { d_ctx };
+                    let sym = if is_raw { r.raw as usize } else { r.delta as usize };
+                    (c, sym)
+                };
+                let mut i = m;
+                if i & 1 == 1 {
+                    i -= 1;
+                    let (c, sym) = get_cs(recs.get_unchecked(i));
+                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), wp);
+                }
+                while i >= 2 {
+                    i -= 2;
+                    let (c1, sym1) = get_cs(recs.get_unchecked(i + 1));
+                    let (c0, sym0) = get_cs(recs.get_unchecked(i));
+                    let (ns1, ns0) = rans_put_pair(
+                        s1,
+                        enc_tbls.get_unchecked(c1).get_unchecked(sym1),
+                        s0,
+                        enc_tbls.get_unchecked(c0).get_unchecked(sym0),
+                        wp,
+                    );
+                    s1 = ns1;
+                    s0 = ns0;
+                }
+            }
+            MODE_POS4_RAW => {
+                let mut i = m;
+                if i & 1 == 1 {
+                    i -= 1;
+                    let r = recs.get_unchecked(i);
+                    let c = (((r.meta & 3) << 2) | (r.prev >> 6)) as usize;
+                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(r.raw as usize), wp);
+                }
+                while i >= 2 {
+                    i -= 2;
+                    let r1 = recs.get_unchecked(i + 1);
+                    let r0 = recs.get_unchecked(i);
+                    let c1 = (((r1.meta & 3) << 2) | (r1.prev >> 6)) as usize;
+                    let c0 = (((r0.meta & 3) << 2) | (r0.prev >> 6)) as usize;
+                    let (ns1, ns0) = rans_put_pair(
+                        s1,
+                        enc_tbls.get_unchecked(c1).get_unchecked(r1.raw as usize),
+                        s0,
+                        enc_tbls.get_unchecked(c0).get_unchecked(r0.raw as usize),
+                        wp,
+                    );
+                    s1 = ns1;
+                    s0 = ns0;
+                }
+            }
+            MODE_POS4_DELTA => {
+                let get_cs = |r: &LitRec| -> (usize, usize) {
+                    let is_d0 = (r.meta & 12) == 0;
+                    let d_ctx = (r.meta & 3) as usize;
+                    let p4_ctx = 4 + (((r.meta & 3) << 2) | (r.prev >> 6)) as usize;
+                    let c = if is_d0 { d_ctx } else { p4_ctx };
+                    let sym = if is_d0 { r.delta as usize } else { r.raw as usize };
+                    (c, sym)
+                };
+                let mut i = m;
+                if i & 1 == 1 {
+                    i -= 1;
+                    let (c, sym) = get_cs(recs.get_unchecked(i));
+                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), wp);
+                }
+                while i >= 2 {
+                    i -= 2;
+                    let (c1, sym1) = get_cs(recs.get_unchecked(i + 1));
+                    let (c0, sym0) = get_cs(recs.get_unchecked(i));
+                    let (ns1, ns0) = rans_put_pair(
+                        s1,
+                        enc_tbls.get_unchecked(c1).get_unchecked(sym1),
+                        s0,
+                        enc_tbls.get_unchecked(c0).get_unchecked(sym0),
+                        wp,
+                    );
+                    s1 = ns1;
+                    s0 = ns0;
+                }
+            }
+            MODE_ORDER2 => {
                 let mut i = m;
                 if i & 1 == 1 {
                     i -= 1;
                     let r = recs.get_unchecked(i);
                     let p2 = *prev2.get_unchecked(i) as usize;
                     let c = ((*map_o2_2.get_unchecked(p2) as usize) << 3) | (*map_o2_1.get_unchecked(r.prev as usize) as usize);
-                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(r.raw as usize), &mut wp);
+                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(r.raw as usize), wp);
                 }
                 while i >= 2 {
                     i -= 2;
@@ -2062,26 +2796,19 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                         enc_tbls.get_unchecked(c1).get_unchecked(r1.raw as usize),
                         s0,
                         enc_tbls.get_unchecked(c0).get_unchecked(r0.raw as usize),
-                        &mut wp,
+                        wp,
                     );
                     s1 = ns1;
                     s0 = ns0;
                 }
             }
-        }
-        MODE_STRIDE2 => {
-            for c in 0..2 {
-                let norm = normalize_11(&f_s2[c]);
-                write_table(out, &norm);
-                build_enc_table(&norm, &mut enc_tbls[c]);
-            }
-            unsafe {
+            MODE_STRIDE2 => {
                 let mut i = m;
                 if i & 1 == 1 {
                     i -= 1;
                     let c = (recs.get_unchecked(i).meta & 1) as usize;
                     let sym = *stride2.get_unchecked(i) as usize;
-                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), &mut wp);
+                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), wp);
                 }
                 while i >= 2 {
                     i -= 2;
@@ -2094,26 +2821,19 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                         enc_tbls.get_unchecked(c1).get_unchecked(sym1),
                         s0,
                         enc_tbls.get_unchecked(c0).get_unchecked(sym0),
-                        &mut wp,
+                        wp,
                     );
                     s1 = ns1;
                     s0 = ns0;
                 }
             }
-        }
-        MODE_STRIDE4 => {
-            for c in 0..4 {
-                let norm = normalize_11(&f_s4[c]);
-                write_table(out, &norm);
-                build_enc_table(&norm, &mut enc_tbls[c]);
-            }
-            unsafe {
+            MODE_STRIDE4 => {
                 let mut i = m;
                 if i & 1 == 1 {
                     i -= 1;
                     let c = (recs.get_unchecked(i).meta & 3) as usize;
                     let sym = *stride4.get_unchecked(i) as usize;
-                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), &mut wp);
+                    s0 = rans_put_raw(s0, enc_tbls.get_unchecked(c).get_unchecked(sym), wp);
                 }
                 while i >= 2 {
                     i -= 2;
@@ -2126,27 +2846,35 @@ fn encode_segment(recs: &[LitRec], prev2: &[u8], stride2: &[u8], stride4: &[u8],
                         enc_tbls.get_unchecked(c1).get_unchecked(sym1),
                         s0,
                         enc_tbls.get_unchecked(c0).get_unchecked(sym0),
-                        &mut wp,
+                        wp,
                     );
                     s1 = ns1;
                     s0 = ns0;
                 }
             }
+            _ => unreachable!(),
         }
-        _ => unreachable!(),
     }
+    (s0, s1)
+}
 
-    let n_words = unsafe { wp.offset_from(w_start) as usize };
-    unsafe { words.set_len(n_words) };
-    // Emit header length, initial states (s0, s1), and words in reverse (forward decode order)
-    ENC_TBLS.with(|b| *b.borrow_mut() = Some(enc_tbls));
-    SCRATCH.with(|s| *s.borrow_mut() = Some(sc));
-    let stream_bytes = 8 + n_words * 2;
-    write_varint(out, stream_bytes as u64);
-    out.reserve(stream_bytes);
-    out.extend_from_slice(&s0.to_le_bytes());
-    out.extend_from_slice(&s1.to_le_bytes());
-    append_words_rev(&words, out);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_seg_bmi2(
+    best_mode: u8,
+    o1_used_k: usize,
+    recs: &[LitRec],
+    prev2: &[u8],
+    stride2: &[u8],
+    stride4: &[u8],
+    map_o1: &[u8; 256],
+    map_o2_1: &[u8; 256],
+    map_o2_2: &[u8; 256],
+    enc_tbls: &[[EncSym; 256]; 40],
+    wp: &mut *mut u16,
+) -> (u32, u32) {
+    unsafe { encode_seg_body(best_mode, o1_used_k, recs, prev2, stride2, stride4, map_o1, map_o2_1, map_o2_2, enc_tbls, wp) }
 }
 
 /// 100% branchless, division-free single 11-bit rANS step (`x + cum + q * (SCALE - freq)`).
@@ -2559,8 +3287,54 @@ impl<'a> LitDec<'a> {
             parity = false;
         }
 
-        // Fast 2-at-a-time unrolled branchless loop: s0 and s1 execute in lockstep!
+        // Fast 2-at-a-time (and 4-at-a-time for Order-0 `single`) unrolled branchless loop!
         if single {
+            while i + 4 <= take && (end as usize) - (ptr as usize) >= 8 {
+                let e0 = unsafe { *tbl.add((s0 & MASK) as usize) };
+                let e1 = unsafe { *tbl.add((s1 & MASK) as usize) };
+                let f0 = e0 & 0xFFF;
+                let f1 = e1 & 0xFFF;
+                bad |= (f0 == 0) | (f1 == 0);
+                let b0 = (e0 >> 24) as u8;
+                let b1 = (e1 >> 24) as u8;
+                let ns0 = f0.wrapping_mul(s0 >> PROB_BITS).wrapping_add((e0 >> 12) & 0xFFF);
+                let r0 = (ns0 < RANS_L) as u32;
+                let m0 = 0u32.wrapping_sub(r0);
+                let w0 = unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+                let ptr1 = unsafe { ptr.add((r0 as usize) << 1) };
+                s0 = (ns0 & !m0) | (((ns0 << 16) | w0) & m0);
+                let ns1 = f1.wrapping_mul(s1 >> PROB_BITS).wrapping_add((e1 >> 12) & 0xFFF);
+                let r1 = (ns1 < RANS_L) as u32;
+                let m1 = 0u32.wrapping_sub(r1);
+                let w1 = unsafe { (ptr1 as *const u16).read_unaligned() }.to_le() as u32;
+                let ptr2 = unsafe { ptr1.add((r1 as usize) << 1) };
+                s1 = (ns1 & !m1) | (((ns1 << 16) | w1) & m1);
+
+                let e2 = unsafe { *tbl.add((s0 & MASK) as usize) };
+                let e3 = unsafe { *tbl.add((s1 & MASK) as usize) };
+                let f2 = e2 & 0xFFF;
+                let f3 = e3 & 0xFFF;
+                bad |= (f2 == 0) | (f3 == 0);
+                let b2 = (e2 >> 24) as u8;
+                let b3 = (e3 >> 24) as u8;
+                let ns2 = f2.wrapping_mul(s0 >> PROB_BITS).wrapping_add((e2 >> 12) & 0xFFF);
+                let r2 = (ns2 < RANS_L) as u32;
+                let m2 = 0u32.wrapping_sub(r2);
+                let w2 = unsafe { (ptr2 as *const u16).read_unaligned() }.to_le() as u32;
+                let ptr3 = unsafe { ptr2.add((r2 as usize) << 1) };
+                s0 = (ns2 & !m2) | (((ns2 << 16) | w2) & m2);
+                let ns3 = f3.wrapping_mul(s1 >> PROB_BITS).wrapping_add((e3 >> 12) & 0xFFF);
+                let r3 = (ns3 < RANS_L) as u32;
+                let m3 = 0u32.wrapping_sub(r3);
+                let w3 = unsafe { (ptr3 as *const u16).read_unaligned() }.to_le() as u32;
+                s1 = (ns3 & !m3) | (((ns3 << 16) | w3) & m3);
+                ptr = unsafe { ptr3.add((r3 as usize) << 1) };
+
+                let packed = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24);
+                unsafe { (o.add(ol + i) as *mut u32).write_unaligned(packed.to_le()) };
+                prev = b3;
+                i += 4;
+            }
             while i + 2 <= take && (end as usize) - (ptr as usize) >= 4 {
                 let e0 = unsafe { *tbl.add((s0 & MASK) as usize) };
                 let e1 = unsafe { *tbl.add((s1 & MASK) as usize) };
@@ -2595,7 +3369,6 @@ impl<'a> LitDec<'a> {
                 let f0 = e0 & 0xFFF;
                 let b0 = (e0 >> 24) as u8;
                 let c1 = cmap[b0 as usize] as usize;
-                // Lookup e1 immediately while s0's multiply + branchless renorm runs in parallel!
                 let e1 = unsafe { *tbl.add((c1 << PROB_BITS) | (s1 & MASK) as usize) };
                 let f1 = e1 & 0xFFF;
                 let b1 = (e1 >> 24) as u8;
@@ -2664,11 +3437,12 @@ impl<'a> LitDec<'a> {
             let mut c1 = self.c1;
             let tbl = self.tbl.as_ptr();
             if last <= ol {
-                // Fast path: all reference bytes are already in `o` (no hist branch!)
+                // Fast path: all reference bytes are already in `o` (no hist branch, hoisted d0!)
                 let src = unsafe { o.add(ol - last) };
                 let dst = unsafe { o.add(ol) };
-                for i in 0..d_rem {
-                    let ctx = if run_off + i == 0 { (ol + i) & 3 } else { 4 + c1 };
+                let mut i = 0usize;
+                if run_off == 0 {
+                    let ctx = ol & 3;
                     let s = if parity { s1 } else { s0 };
                     let e = unsafe { *tbl.add((ctx << PROB_BITS) | (s & MASK) as usize) };
                     let freq = e & 0xFFF;
@@ -2685,10 +3459,79 @@ impl<'a> LitDec<'a> {
                     }
                     if parity { s1 = ns; } else { s0 = ns; }
                     parity = !parity;
-                    if run_off + i != 0 {
-                        c1 = D1_CLASS[dv as usize] as usize;
+                    unsafe { *dst = dv.wrapping_add(*src) };
+                    i = 1;
+                }
+                if parity && i < d_rem {
+                    let ctx = 4 + c1;
+                    let e = unsafe { *tbl.add((ctx << PROB_BITS) | (s1 & MASK) as usize) };
+                    let freq = e & 0xFFF;
+                    bad |= freq == 0;
+                    let dv = (e >> 24) as u8;
+                    let mut ns = freq.wrapping_mul(s1 >> PROB_BITS).wrapping_add((e >> 12) & 0xFFF);
+                    if ns < RANS_L {
+                        if (end as usize) - (ptr as usize) >= 2 {
+                            ns = (ns << 16) | unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+                            ptr = unsafe { ptr.add(2) };
+                        } else {
+                            bad = true;
+                        }
                     }
+                    s1 = ns;
+                    parity = false;
+                    c1 = D1_CLASS[dv as usize] as usize;
                     unsafe { *dst.add(i) = dv.wrapping_add(*src.add(i)) };
+                    i += 1;
+                }
+                while i + 2 <= d_rem && (end as usize) - (ptr as usize) >= 4 {
+                    let e0 = unsafe { *tbl.add(((4 + c1) << PROB_BITS) | (s0 & MASK) as usize) };
+                    let f0 = e0 & 0xFFF;
+                    let dv0 = (e0 >> 24) as u8;
+                    let c1_next = D1_CLASS[dv0 as usize] as usize;
+                    let e1 = unsafe { *tbl.add(((4 + c1_next) << PROB_BITS) | (s1 & MASK) as usize) };
+                    let f1 = e1 & 0xFFF;
+                    let dv1 = (e1 >> 24) as u8;
+                    bad |= (f0 == 0) | (f1 == 0);
+                    let ns0 = f0.wrapping_mul(s0 >> PROB_BITS).wrapping_add((e0 >> 12) & 0xFFF);
+                    let r0 = (ns0 < RANS_L) as u32;
+                    let m0 = 0u32.wrapping_sub(r0);
+                    let w0 = unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+                    let ptr1 = unsafe { ptr.add((r0 as usize) << 1) };
+                    s0 = (ns0 & !m0) | (((ns0 << 16) | w0) & m0);
+                    let ns1 = f1.wrapping_mul(s1 >> PROB_BITS).wrapping_add((e1 >> 12) & 0xFFF);
+                    let r1b = (ns1 < RANS_L) as u32;
+                    let m1 = 0u32.wrapping_sub(r1b);
+                    let w1 = unsafe { (ptr1 as *const u16).read_unaligned() }.to_le() as u32;
+                    s1 = (ns1 & !m1) | (((ns1 << 16) | w1) & m1);
+                    ptr = unsafe { ptr1.add((r1b as usize) << 1) };
+                    c1 = D1_CLASS[dv1 as usize] as usize;
+                    unsafe {
+                        *dst.add(i) = dv0.wrapping_add(*src.add(i));
+                        *dst.add(i + 1) = dv1.wrapping_add(*src.add(i + 1));
+                    }
+                    i += 2;
+                }
+                while i < d_rem {
+                    let ctx = 4 + c1;
+                    let s = if parity { s1 } else { s0 };
+                    let e = unsafe { *tbl.add((ctx << PROB_BITS) | (s & MASK) as usize) };
+                    let freq = e & 0xFFF;
+                    bad |= freq == 0;
+                    let dv = (e >> 24) as u8;
+                    let mut ns = freq.wrapping_mul(s >> PROB_BITS).wrapping_add((e >> 12) & 0xFFF);
+                    if ns < RANS_L {
+                        if (end as usize) - (ptr as usize) >= 2 {
+                            ns = (ns << 16) | unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+                            ptr = unsafe { ptr.add(2) };
+                        } else {
+                            bad = true;
+                        }
+                    }
+                    if parity { s1 = ns; } else { s0 = ns; }
+                    parity = !parity;
+                    c1 = D1_CLASS[dv as usize] as usize;
+                    unsafe { *dst.add(i) = dv.wrapping_add(*src.add(i)) };
+                    i += 1;
                 }
             } else {
                 let base = hist.len();
@@ -2782,14 +3625,14 @@ impl<'a> LitDec<'a> {
             let r0 = (ns0 < RANS_L) as u32;
             let m0 = 0u32.wrapping_sub(r0);
             let w0 = unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+            let ptr1 = unsafe { ptr.add((r0 as usize) << 1) };
             s0 = (ns0 & !m0) | (((ns0 << 16) | w0) & m0);
-            ptr = unsafe { ptr.add((r0 as usize) << 1) };
             let ns1 = f1.wrapping_mul(s1 >> PROB_BITS).wrapping_add((e1 >> 12) & 0xFFF);
-            let r1 = (ns1 < RANS_L) as u32;
-            let m1 = 0u32.wrapping_sub(r1);
-            let w1 = unsafe { (ptr as *const u16).read_unaligned() }.to_le() as u32;
+            let r1b = (ns1 < RANS_L) as u32;
+            let m1 = 0u32.wrapping_sub(r1b);
+            let w1 = unsafe { (ptr1 as *const u16).read_unaligned() }.to_le() as u32;
             s1 = (ns1 & !m1) | (((ns1 << 16) | w1) & m1);
-            ptr = unsafe { ptr.add((r1 as usize) << 1) };
+            ptr = unsafe { ptr1.add((r1b as usize) << 1) };
             unsafe {
                 *o.add(p0) = b0;
                 *o.add(p0 + 1) = b1;
@@ -3093,17 +3936,23 @@ mod tests {
         }
         fn check_pb<const PB_I: i32, const PB_U: u32>(data: &[u8], cnts: &[u32; 256]) {
             let norm = normalize_pb::<PB_U>(cnts);
-            let mut enc = [EncSym::default(); 256];
-            build_enc_table_pb::<PB_U>(&norm, &mut enc);
             let mut tbl = vec![0u32; 1usize << PB_U];
+            let mut tbl_s = vec![0u32; 1usize << PB_U];
             build_dec_table_pb::<PB_U>(&norm, &mut tbl);
+            build_dec_table_scalar(&norm, &mut tbl_s);
+            assert_eq!(tbl, tbl_s, "build_dec_table AVX2 vs scalar mismatch PB={PB_U}");
             let mut words = Vec::new();
             let mut stream = Vec::new();
+            let mut stream_s = Vec::new();
             let mut lens: Vec<usize> = (0..=64).collect();
-            lens.push(data.len());
+            lens.extend_from_slice(&[65, 79, 80, 95, 96, 255, 256, 1000, data.len()]);
+            lens.retain(|&l| l <= data.len());
             for &len in &lens {
                 stream.clear();
-                rans16_encode_o0(&data[..len], &enc, &mut words, &mut stream);
+                stream_s.clear();
+                rans16_encode_o0_pb::<PB_U>(&data[..len], &norm, &mut words, &mut stream);
+                rans16_encode_o0_scalar::<PB_U>(&data[..len], &norm, &mut words, &mut stream_s);
+                assert_eq!(stream, stream_s, "rans16 AVX2 encoder vs scalar mismatch PB={PB_U} len={len}");
                 let mut r = &stream[..];
                 let mut st_a = [0u32; 16];
                 for j in 0..16 {
@@ -3124,6 +3973,57 @@ mod tests {
         }
         check_pb::<10, 10>(&data, &cnts);
         check_pb::<11, 11>(&data, &cnts);
+        // Single-symbol alphabet check (freq == scale)
+        let mut one_cnt = [0u32; 256];
+        one_cnt[77] = 500;
+        let ones = vec![77u8; 500];
+        check_pb::<10, 10>(&ones, &one_cnt);
+        check_pb::<11, 11>(&ones, &one_cnt);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cluster_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let mut ccost = Box::new(CostTable([[0u32; 32]; 256]));
+        for r in 0..256 {
+            for cl in 0..32 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ccost.0[r][cl] = ((x >> 40) as u32) & 0xFFFF;
+            }
+        }
+        let entries: Vec<(u8, u32)> = (0..120)
+            .map(|i| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((i * 2 + 1) & 255) as u8, ((x >> 48) as u32) + 1)
+            })
+            .collect();
+        for &k in &[4usize, 8, 16, 32] {
+            for &sh in &[0u32, 4] {
+                let a = unsafe { best_cluster_avx2(&entries, &ccost, k, sh) };
+                let s = best_cluster_scalar(&entries, &ccost, k, sh);
+                assert_eq!(a, s, "k={k} sh={sh}");
+            }
+        }
+        // Verify AVX2 single-pass entropy_q12 & u16 sparse row scan match scalar
+        let mut hist = [0u32; 256];
+        let mut hist16 = [0u16; 256];
+        for i in 0..256 {
+            if i % 3 != 0 {
+                let v = ((i * 97 + 13) & 4095) as u32;
+                hist[i] = v;
+                hist16[i] = v as u16;
+            }
+        }
+        assert_eq!(unsafe { entropy_q12_avx2(&hist) }, entropy_q12_scalar(&hist));
+        let (mut g1, mut g2) = ([0u32; 256], [0u32; 256]);
+        let (mut sp1, mut sp2) = (Vec::new(), Vec::new());
+        let r1 = unsafe { scan_row_sparse_u16_avx2(&hist16, &mut g1, &mut sp1) };
+        let r2 = unsafe { scan_row_sparse_avx2(&hist, &mut g2, &mut sp2) };
+        assert_eq!((r1, g1, sp1), (r2, g2, sp2));
     }
 
     #[test]

@@ -1326,7 +1326,7 @@ pub(crate) mod pool {
         }
     }
 
-    /// Decode buffers: up to 256, of 64 KB or more.
+    /// Decode and block buffers: up to 256, of 64 KB or more.
     static FREE: Pool = Pool::new(256, 64 << 10);
 
     /// An empty buffer with room for at least `cap` bytes (the smallest kept one that fits).
@@ -1337,6 +1337,22 @@ pub(crate) mod pool {
                 v
             }
             None => Vec::with_capacity(cap),
+        }
+    }
+
+    /// A buffer of exact initialized length `len` (reusing already-initialized pooled pages
+    /// without re-zeroing when available, avoiding redundant `memset` before `read_at`).
+    pub fn take_len(len: usize) -> Vec<u8> {
+        match FREE.take_fit(len) {
+            Some(mut v) => {
+                if v.len() < len {
+                    v.resize(len, 0);
+                } else {
+                    v.truncate(len);
+                }
+                v
+            }
+            None => vec![0u8; len],
         }
     }
 
@@ -1492,33 +1508,80 @@ pub(crate) mod prof {
 pub(crate) mod codec {
     //! Small shared helpers: entropy estimate, CRC-32.
 
+    /// Accumulates byte counts of `data` into four parallel tables (eliminating store-forwarding
+    /// stalls on repeated byte values) using 8-byte unaligned loads.
+    #[inline(always)]
+    fn hist_add(t: &mut [[u32; 256]; 4], data: &[u8]) {
+        let mut p = data.as_ptr();
+        let mut rem = data.len();
+        // safety: `p` stays within `data` for every 8-byte load and tail byte
+        unsafe {
+            while rem >= 8 {
+                let w = (p as *const u64).read_unaligned().to_le();
+                *t[0].get_unchecked_mut((w & 0xff) as usize) += 1;
+                *t[1].get_unchecked_mut(((w >> 8) & 0xff) as usize) += 1;
+                *t[2].get_unchecked_mut(((w >> 16) & 0xff) as usize) += 1;
+                *t[3].get_unchecked_mut(((w >> 24) & 0xff) as usize) += 1;
+                *t[0].get_unchecked_mut(((w >> 32) & 0xff) as usize) += 1;
+                *t[1].get_unchecked_mut(((w >> 40) & 0xff) as usize) += 1;
+                *t[2].get_unchecked_mut(((w >> 48) & 0xff) as usize) += 1;
+                *t[3].get_unchecked_mut((w >> 56) as usize) += 1;
+                p = p.add(8);
+                rem -= 8;
+            }
+            while rem > 0 {
+                *t[0].get_unchecked_mut(*p as usize) += 1;
+                p = p.add(1);
+                rem -= 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn entropy_from_tables(t: &[[u32; 256]; 4], n: usize) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let n = n as u64;
+        let ln = log2_fixed(n);
+        let mut bits: u64 = 0;
+        for i in 0..256 {
+            let c = t[0][i] + t[1][i] + t[2][i] + t[3][i];
+            if c > 0 {
+                bits += c as u64 * (ln - log2_fixed(c as u64));
+            }
+        }
+        (bits * 1000 / 1024 / n) as u32
+    }
+
     /// Order-0 entropy in bits per byte, scaled by 1000 (8000 = random).
     pub fn entropy_milli(data: &[u8]) -> u32 {
         if data.is_empty() {
             return 0;
         }
-        // four tables: a run of one byte value would wait on its own count every byte
         let mut t = [[0u32; 256]; 4];
-        let mut w = data.chunks_exact(4);
-        for c in &mut w {
-            t[0][c[0] as usize] += 1;
-            t[1][c[1] as usize] += 1;
-            t[2][c[2] as usize] += 1;
-            t[3][c[3] as usize] += 1;
+        hist_add(&mut t, data);
+        entropy_from_tables(&t, data.len())
+    }
+
+    /// Exact single-pass equivalent of `entropy_milli(&data[..data.len().min(sample)]) > thresh
+    /// && entropy_milli(data) > thresh`: reuses the sample's histogram over the remaining tail
+    /// so incompressible blocks are never scanned twice.
+    pub fn is_high_entropy(data: &[u8], sample: usize, thresh: u32) -> bool {
+        if data.is_empty() {
+            return false;
         }
-        for &b in w.remainder() {
-            t[0][b as usize] += 1;
+        let first = data.len().min(sample);
+        let mut t = [[0u32; 256]; 4];
+        hist_add(&mut t, &data[..first]);
+        if entropy_from_tables(&t, first) <= thresh {
+            return false;
         }
-        let h: [u32; 256] = std::array::from_fn(|i| t[0][i] + t[1][i] + t[2][i] + t[3][i]);
-        // integer log2 approximation in 1/1024 units, deterministic
-        let n = data.len() as u64;
-        let mut bits: u64 = 0;
-        for &c in h.iter() {
-            if c > 0 {
-                bits += c as u64 * (log2_fixed(n) - log2_fixed(c as u64));
-            }
+        if first == data.len() {
+            return true;
         }
-        (bits * 1000 / 1024 / n) as u32
+        hist_add(&mut t, &data[first..]);
+        entropy_from_tables(&t, data.len()) > thresh
     }
 
     /// log2(x) * 1024, integer.
@@ -1573,11 +1636,11 @@ pub(crate) mod codec {
         !crc_update(!0, data)
     }
 
-    /// Runs the CRC register `c` over `data`: carry-less multiply folding where the CPU
+    /// Runs the CRC register `c` over `data`: 8-way carry-less multiply folding where the CPU
     /// has it (many times faster), else slicing by 8. Both give the same value.
     fn crc_update(c: u32, data: &[u8]) -> u32 {
         #[cfg(target_arch = "x86_64")]
-        if data.len() >= 128 && has_clmul() {
+        if data.len() >= 64 && has_clmul() {
             return unsafe { crc_clmul(c, data) };
         }
         crc_sw(c, data)
@@ -1615,18 +1678,20 @@ pub(crate) mod codec {
         false
     }
 
-    /// CRC-32 by folding 128-bit lanes with carry-less multiplies (Intel's "Fast CRC
-    /// Computation for Generic Polynomials Using PCLMULQDQ", bit-reflected form), then a
-    /// Barrett reduction; the tail (< 16 bytes) goes through `crc_sw`. Needs >= 64 bytes.
+    /// CRC-32 by 8-way (128-byte) unrolled carry-less multiply folding (Intel bit-reflected
+    /// CRC-32 polynomial), then 4-way -> 1-way -> Barrett reduction; tail (< 16 bytes) via
+    /// `crc_sw`. Needs >= 64 bytes.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
     unsafe fn crc_clmul(c: u32, mut data: &[u8]) -> u32 {
         use std::arch::x86_64::*;
-        const K1: i64 = 0x1_5444_2bd4;
-        const K2: i64 = 0x1_c6e4_1596;
-        const K3: i64 = 0x1_7519_97d0;
-        const K4: i64 = 0x0_ccaa_009e;
-        const K5: i64 = 0x1_63cd_6124;
+        const K128_1: i64 = 0x1_e88e_f372; // x^(1024+32) mod P (bit-reflected)
+        const K128_2: i64 = 0x1_4a7f_e880; // x^(1024-32) mod P (bit-reflected)
+        const K1: i64 = 0x1_5444_2bd4;     // x^(512+32)
+        const K2: i64 = 0x1_c6e4_1596;     // x^(512-32)
+        const K3: i64 = 0x1_7519_97d0;     // x^(128+32)
+        const K4: i64 = 0x0_ccaa_009e;     // x^(128-32)
+        const K5: i64 = 0x1_63cd_6124;     // x^64
         const P: i64 = 0x1_DB71_0641;
         const U: i64 = 0x1_F701_1641;
         #[inline(always)]
@@ -1640,12 +1705,35 @@ pub(crate) mod codec {
             unsafe { _mm_xor_si128(_mm_xor_si128(b, _mm_clmulepi64_si128(a, k, 0x00)), _mm_clmulepi64_si128(a, k, 0x11)) }
         }
         unsafe {
-            let mut x3 = get(&mut data);
-            let mut x2 = get(&mut data);
-            let mut x1 = get(&mut data);
-            let mut x0 = get(&mut data);
-            x3 = _mm_xor_si128(x3, _mm_cvtsi32_si128(c as i32));
             let k12 = _mm_set_epi64x(K2, K1);
+            let (mut x3, mut x2, mut x1, mut x0) = if data.len() >= 128 {
+                let mut x7 = _mm_xor_si128(get(&mut data), _mm_cvtsi32_si128(c as i32));
+                let mut x6 = get(&mut data);
+                let mut x5 = get(&mut data);
+                let mut x4 = get(&mut data);
+                let mut x3 = get(&mut data);
+                let mut x2 = get(&mut data);
+                let mut x1 = get(&mut data);
+                let mut x0 = get(&mut data);
+                let k128 = _mm_set_epi64x(K128_2, K128_1);
+                while data.len() >= 128 {
+                    x7 = fold(x7, get(&mut data), k128);
+                    x6 = fold(x6, get(&mut data), k128);
+                    x5 = fold(x5, get(&mut data), k128);
+                    x4 = fold(x4, get(&mut data), k128);
+                    x3 = fold(x3, get(&mut data), k128);
+                    x2 = fold(x2, get(&mut data), k128);
+                    x1 = fold(x1, get(&mut data), k128);
+                    x0 = fold(x0, get(&mut data), k128);
+                }
+                (fold(x7, x3, k12), fold(x6, x2, k12), fold(x5, x1, k12), fold(x4, x0, k12))
+            } else {
+                let x3 = _mm_xor_si128(get(&mut data), _mm_cvtsi32_si128(c as i32));
+                let x2 = get(&mut data);
+                let x1 = get(&mut data);
+                let x0 = get(&mut data);
+                (x3, x2, x1, x0)
+            };
             while data.len() >= 64 {
                 x3 = fold(x3, get(&mut data), k12);
                 x2 = fold(x2, get(&mut data), k12);
@@ -1768,5 +1856,28 @@ pub(crate) mod codec {
             assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         }
 
+        #[test]
+        fn high_entropy_matches_two_pass() {
+            let mut x = 1u64;
+            let rand: Vec<u8> = (0..100_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let mut mixed = rand.clone();
+            mixed[60_000..].fill(0x41);
+            for data in [&rand[..], &mixed[..], &b"aaaaabbbbbccccc"[..], &[]] {
+                for &sample in &[1024usize, 32_768, 65_536, 1 << 20] {
+                    for &thresh in &[0u32, 4000, 7900, 7990, 8000] {
+                        let s = &data[..data.len().min(sample)];
+                        let want = entropy_milli(s) > thresh && entropy_milli(data) > thresh;
+                        assert_eq!(is_high_entropy(data, sample, thresh), want);
+                    }
+                }
+            }
+        }
     }
 }

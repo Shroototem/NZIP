@@ -294,8 +294,12 @@ fn run(a: Args) -> io::Result<bool> {
             let single = if input.is_dir() { None } else { Some(outfile::open_input(&input)?) };
             outfile::not_same(&input, &out_path)?;
             let (guard, file) = outfile::OutFile::create(&out_path, a.force)?;
-            disk::watch(guard.temp_path());
-            let mut out = BufWriter::with_capacity(1 << 20, disk::Paced::new(file));
+            let is_small_single = single.as_ref().is_some_and(|(_, m)| m.len() <= container::BLOCK_SIZE as u64);
+            if !is_small_single {
+                disk::watch(guard.temp_path());
+            }
+            let buf_cap = single.as_ref().map_or(1 << 20, |(_, m)| (m.len() as usize).clamp(4096, 1 << 20));
+            let mut out = BufWriter::with_capacity(buf_cap, disk::Paced::new(file));
             let mut dup_bytes = 0u64;
             let mut grown = 0u64;
             let st = if single.is_none() {
@@ -528,12 +532,18 @@ fn huge_malloc() {
     }
 }
 
+/// True when archiving `input` is large enough (directory or >= 8 MiB file) that `huge_malloc`
+/// re-exec pays for itself in reduced page faults and faster process teardown.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn wants_huge_malloc(input: &std::path::Path) -> bool {
+    match std::fs::metadata(input) {
+        Ok(m) => m.is_dir() || m.len() >= (8 << 20),
+        Err(_) => false,
+    }
+}
+
 fn main() {
     sys::name_process();
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if std::env::args_os().nth(1).is_some_and(|c| c == "a") {
-        huge_malloc();
-    }
     #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
     {
         // no argument, or only an archive: the window
@@ -562,9 +572,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // (known only now if no command was given)
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if a.cmd == "a" {
+    if a.cmd == "a" && a.input.as_deref().is_some_and(wants_huge_malloc) {
         huge_malloc();
     }
     outfile::install_handler();

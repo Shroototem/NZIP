@@ -69,11 +69,51 @@ fn extend(s: &[u8], a: usize, b: usize, from: usize) -> usize {
     while b + l + 8 <= n {
         let x = rd64(s, a + l) ^ rd64(s, b + l);
         if x != 0 {
-            return l + (x.trailing_zeros() / 8) as usize;
+            return l + (x.trailing_zeros() >> 3) as usize;
         }
         l += 8;
     }
     while b + l < n && s[a + l] == s[b + l] {
+        l += 1;
+    }
+    l
+}
+
+/// 32-byte AVX2 match extender (checks 8 bytes first for short matches, then 32 bytes/iter).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1")]
+#[inline]
+unsafe fn extend_avx2(s: &[u8], a: usize, b: usize, from: usize) -> usize {
+    use std::arch::x86_64::*;
+    let mut l = from;
+    let n = s.len();
+    if b + l + 8 <= n {
+        let x = rd64(s, a + l) ^ rd64(s, b + l);
+        if x != 0 {
+            return l + (x.trailing_zeros() >> 3) as usize;
+        }
+        l += 8;
+    }
+    let ptr = s.as_ptr();
+    unsafe {
+        while b + l + 32 <= n {
+            let va = _mm256_loadu_si256(ptr.add(a + l) as *const __m256i);
+            let vb = _mm256_loadu_si256(ptr.add(b + l) as *const __m256i);
+            let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
+            if m != u32::MAX {
+                return l + (!m).trailing_zeros() as usize;
+            }
+            l += 32;
+        }
+    }
+    while b + l + 8 <= n {
+        let x = rd64(s, a + l) ^ rd64(s, b + l);
+        if x != 0 {
+            return l + (x.trailing_zeros() >> 3) as usize;
+        }
+        l += 8;
+    }
+    while b + l < n && unsafe { *ptr.add(a + l) == *ptr.add(b + l) } {
         l += 1;
     }
     l
@@ -138,7 +178,7 @@ impl Match {
 /// history (`th`).
 ///
 /// `prefetch(s, i)` keeps the hashes it computed, for the `find(s, i)` that mostly follows.
-struct Finder<const W: usize, const HAS_HIST: bool> {
+struct Finder<const W: usize, const HAS_HIST: bool, const AVX2: bool> {
     t: Vec<u32>,
     bits: u32,
     /// most recent position per 8-byte hash: finds long matches the short table lost
@@ -166,7 +206,16 @@ struct Finder<const W: usize, const HAS_HIST: bool> {
     pf_htag: u32,
 }
 
-impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
+impl<const W: usize, const HAS_HIST: bool, const AVX2: bool> Finder<W, HAS_HIST, AVX2> {
+    #[inline(always)]
+    fn ext(s: &[u8], a: usize, b: usize, from: usize) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 {
+            // safety: AVX2=true is only instantiated inside `parse_w_avx2` (`avx2,bmi1,bmi2`)
+            return unsafe { extend_avx2(s, a, b, from) };
+        }
+        extend(s, a, b, from)
+    }
     /// (slot, check bits) of the 4-byte hash of `q = rd64(s, i)`, the 5th byte in the top ones
     #[inline(always)]
     fn slot_q(&self, q: u64) -> (usize, u32) {
@@ -321,7 +370,7 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
             }
             l
         } else {
-            extend(s, c, i, 8)
+            Self::ext(s, c, i, 8)
         };
         let sc = worth(l, d, false);
         if sc > sc_now {
@@ -355,7 +404,7 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
             if (e ^ ltag) & self.tag5_mask == 0 {
                 let c = (e & self.pmask) as usize;
                 if c < i && rd64(s, c) == q {
-                    let l = extend(s, c, i, 8);
+                    let l = Self::ext(s, c, i, 8);
                     let sc = worth(l, i - c, false);
                     if sc > best_sc {
                         best = Some((c, l));
@@ -412,6 +461,14 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
                 }
                 self.push(h, new_e);
             }
+        } else if W == 1 {
+            // safety: h < t.len()
+            let slot = unsafe { self.t.get_unchecked_mut(h) };
+            let e = *slot;
+            *slot = new_e;
+            if !tl_long {
+                self.check_cand(s, i, q, tag, e, &mut best, &mut best_sc, false, false);
+            }
         } else {
             if !tl_long {
                 for w in 0..W {
@@ -432,7 +489,7 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
             if e != 0 && (e ^ htag) & self.tag5_mask == 0 {
                 let c = (e & self.pmask) as usize;
                 if rd64(s, c) == q {
-                    let l = extend(s, c, i, 8);
+                    let l = Self::ext(s, c, i, 8);
                     let sc = worth(l, i - c, false);
                     if sc > best_sc {
                         best = Some((c, l));
@@ -463,7 +520,7 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
         let x3 = v ^ rd32(s, i - r3);
         if ((x0 & rep_mask) == 0) | ((x1 & rep_mask) == 0) | ((x2 & rep_mask) == 0) | ((x3 & rep_mask) == 0) {
             if (x0 & rep_mask) == 0 {
-                let l = if x0 == 0 { extend(s, i - r0, i, 4) } else { 3 };
+                let l = if x0 == 0 { Self::ext(s, i - r0, i, 4) } else { 3 };
                 if l >= 16 {
                     self.insert(s, i);
                     let sc = worth(l, r0, true);
@@ -477,7 +534,7 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
             }
             for (r, x) in [(r1, x1), (r2, x2), (r3, x3)] {
                 if (x & rep_mask) == 0 {
-                    let l = if x == 0 { extend(s, i - r, i, 4) } else { 3 };
+                    let l = if x == 0 { Self::ext(s, i - r, i, 4) } else { 3 };
                     let raw_sc = worth(l, r, true);
                     let cmp_sc = raw_sc - 1;
                     if cmp_sc > best_sc || (best.is_none() && raw_sc > min_sc) {
@@ -492,7 +549,7 @@ impl<const W: usize, const HAS_HIST: bool> Finder<W, HAS_HIST> {
             }
         }
         if HAS_HIST && rr != 0 && v == rd32(s, i - rr) {
-            let l = extend(s, i - rr, i, 4);
+            let l = Self::ext(s, i - rr, i, 4);
             let sc = worth(l, rr, false);
             if sc > best_sc {
                 best = Some(Match::new(i, i - rr, l, false, sc));
@@ -549,6 +606,24 @@ fn parse_from(s: &[u8], start: usize, strong: bool) -> Vec<Seq> {
 }
 
 fn parse_w<const W: usize, const HAS_HIST: bool>(s: &[u8], start: usize, e: Effort) -> Vec<Seq> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+    {
+        return unsafe { parse_w_avx2::<W, HAS_HIST>(s, start, e) };
+    }
+    parse_w_body::<W, HAS_HIST, false>(s, start, e)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn parse_w_avx2<const W: usize, const HAS_HIST: bool>(s: &[u8], start: usize, e: Effort) -> Vec<Seq> {
+    parse_w_body::<W, HAS_HIST, true>(s, start, e)
+}
+
+#[inline(always)]
+fn parse_w_body<const W: usize, const HAS_HIST: bool, const AVX2: bool>(s: &[u8], start: usize, e: Effort) -> Vec<Seq> {
     let n = s.len();
     let mut seqs: Vec<Seq> = Vec::with_capacity((n - start) / 16);
     let hb = knob("NZ_FHB", e.hb as usize) as u32;
@@ -571,7 +646,7 @@ fn parse_w<const W: usize, const HAS_HIST: bool>(s: &[u8], start: usize, e: Effo
     };
     let tag5_mask = !pmask;
     let tag4_mask = tag5_mask & 0x07FF_FFFF;
-    let mut f = Finder::<W, HAS_HIST> {
+    let mut f = Finder::<W, HAS_HIST, AVX2> {
         t,
         bits: hb,
         tl,
@@ -745,6 +820,28 @@ fn parse_w<const W: usize, const HAS_HIST: bool>(s: &[u8], start: usize, e: Effo
 
 thread_local!(static TABLES: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) });
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_sparse_anchors_avx2(s: &[u8], limit: usize, anchors: &mut Vec<u32>) -> usize {
+    use std::arch::x86_64::*;
+    let mut q = 0usize;
+    unsafe {
+        let hi = _mm256_set1_epi8(0xF8u8 as i8);
+        let zero = _mm256_setzero_si256();
+        let ptr = s.as_ptr();
+        while q + 32 <= limit {
+            let v = _mm256_loadu_si256(ptr.add(q) as *const __m256i);
+            let mut m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v, hi), zero)) as u32;
+            while m != 0 {
+                anchors.push((q + m.trailing_zeros() as usize) as u32);
+                m &= m - 1;
+            }
+            q += 32;
+        }
+    }
+    q
+}
+
 /// Parse for data that looks random (packed, encrypted): only long repeats are worth
 /// anything there, such as the same zip entry in two archives. Positions whose
 /// byte is below 8 are anchors: content-defined, so both copies of a repeat pick the
@@ -761,18 +858,25 @@ fn parse_sparse(s: &[u8], start: usize) -> Vec<Seq> {
         let pbits = usize::BITS - n.leading_zeros();
         let pmask = if pbits >= 32 { u32::MAX } else { (1u32 << pbits) - 1 };
         // reused by the thread's next block (a fresh one is faulted in page by page)
-        let mut t = SPARSE.with(|x| std::mem::take(&mut *x.borrow_mut()));
+        let (mut t, mut anchors) = SPARSE.with(|x| std::mem::take(&mut *x.borrow_mut()));
         t.clear();
         t.resize(1 << tbits, 0);
+        anchors.clear();
+        let need_an = (n >> 5) + (n >> 7);
+        if anchors.capacity() < need_an {
+            anchors.reserve(need_an - anchors.capacity());
+        }
         let mut reps = [1usize; REPS];
         let limit = n - 8;
         // pass 1: the anchor positions = bytes below 8 (about 1 in 32 of random data),
-        // 16 bytes per step
-        let mut anchors: Vec<u32> = Vec::with_capacity((n >> 5) + (n >> 7));
+        // 32 bytes per step with AVX2 (16 bytes with SSE2 fallback)
         let hash = |i: usize| -> u64 { read64(s, i).wrapping_mul(0x9E37_79B9_7F4A_7C15) };
-        let mut q = 0;
+        let mut q = 0usize;
         #[cfg(target_arch = "x86_64")]
         {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                q = unsafe { scan_sparse_anchors_avx2(s, limit, &mut anchors) };
+            }
             use std::arch::x86_64::*;
             // safety: SSE2 is part of x86_64; each load reads q..q + 16 <= limit < n
             unsafe {
@@ -836,12 +940,12 @@ fn parse_sparse(s: &[u8], start: usize) -> Vec<Seq> {
             i = st + len;
             anchor = i;
         }
-        SPARSE.with(|x| *x.borrow_mut() = t);
+        SPARSE.with(|x| *x.borrow_mut() = (t, anchors));
     }
     seqs
 }
 
-thread_local!(static SPARSE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) });
+thread_local!(static SPARSE: std::cell::RefCell<(Vec<u32>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) });
 
 /// For data that looks random: long repeats only (see `parse_sparse`), None if there
 /// are none. `start`: as in `compress_from_filtered`.
@@ -893,47 +997,179 @@ pub fn compress_strong(s: &[u8]) -> Vec<u8> {
     compress_inner(s, true)
 }
 
+thread_local! {
+    static CODE_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Codes a parse; `packed`: the literals stay raw (known to be random).
 fn code(s: &[u8], start: usize, seqs: &[Seq], packed: bool, filter: u8) -> Vec<u8> {
-    let lit_stream = crate::rans::encode_lits(s, start, seqs, packed);
-    let seq_stream = crate::seqc::encode(seqs);
-    let mut out = Vec::with_capacity(lit_stream.len() + seq_stream.len() + 32);
-    write_varint(&mut out, seqs.len() as u64);
-    out.push(filter);
-    write_varint(&mut out, lit_stream.len() as u64);
-    out.extend_from_slice(&lit_stream);
-    out.extend_from_slice(&seq_stream);
-    out
+    CODE_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (lit_stream, seq_stream) = &mut *guard;
+        crate::rans::encode_lits_into(s, start, seqs, packed, lit_stream);
+        crate::seqc::encode_into(seqs, seq_stream);
+        let mut out = crate::pool::take(lit_stream.len() + seq_stream.len() + 32);
+        write_varint(&mut out, seqs.len() as u64);
+        out.push(filter);
+        write_varint(&mut out, lit_stream.len() as u64);
+        out.extend_from_slice(lit_stream);
+        out.extend_from_slice(seq_stream);
+        out
+    })
 }
 
 // ---------------------------------------------------------------- decoder
 
-pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
-    decompress_with(src, &[], n)
+/// Fast match copy inside `out` with >= 64 spare tail bytes:
+/// - `d >= 32` (AVX2): 32-byte wild-copy
+/// - `d in 16..32`: 16-byte `u128` wild-copy
+/// - `d in 8..16`: 8-byte `u64` wild-copy
+/// - `d == 1`: 32B broadcast for short runs, ERMS `write_bytes` for long runs
+/// - `d in {2, 4}`: 32B pattern broadcast wild-copy
+/// - `d in {3, 5, 6, 7}`: O(1) doubling to period >= 16, then 16B `u128` wild-copy!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn copy_match_avx2(dst: *mut u8, from: *const u8, d: usize, len: usize) {
+    use std::arch::x86_64::*;
+    unsafe {
+        if d >= 32 {
+            let v = _mm256_loadu_si256(from as *const __m256i);
+            _mm256_storeu_si256(dst as *mut __m256i, v);
+            if len > 32 {
+                let mut j = 32;
+                while j < len {
+                    let v = _mm256_loadu_si256(from.add(j) as *const __m256i);
+                    _mm256_storeu_si256(dst.add(j) as *mut __m256i, v);
+                    j += 32;
+                }
+            }
+        } else if d >= 16 {
+            (dst as *mut u128).write_unaligned((from as *const u128).read_unaligned());
+            if len > 16 {
+                let mut j = 16;
+                while j < len {
+                    (dst.add(j) as *mut u128).write_unaligned((from.add(j) as *const u128).read_unaligned());
+                    j += 16;
+                }
+            }
+        } else if d >= 8 {
+            let mut j = 0;
+            while j < len {
+                (dst.add(j) as *mut u64).write_unaligned((from.add(j) as *const u64).read_unaligned());
+                j += 8;
+            }
+        } else if d == 1 {
+            if len <= 64 {
+                let v = _mm256_set1_epi8(*from as i8);
+                _mm256_storeu_si256(dst as *mut __m256i, v);
+                if len > 32 {
+                    _mm256_storeu_si256(dst.add(32) as *mut __m256i, v);
+                }
+            } else {
+                std::ptr::write_bytes(dst, *from, len);
+            }
+        } else if d == 2 {
+            let pat = ((from as *const u16).read_unaligned().to_le() as u64).wrapping_mul(0x0001_0001_0001_0001);
+            let v = _mm256_set1_epi64x(pat as i64);
+            let mut j = 0;
+            while j < len {
+                _mm256_storeu_si256(dst.add(j) as *mut __m256i, v);
+                j += 32;
+            }
+        } else if d == 4 {
+            let pat = (from as *const u32).read_unaligned();
+            let v = _mm256_set1_epi32(pat as i32);
+            let mut j = 0;
+            while j < len {
+                _mm256_storeu_si256(dst.add(j) as *mut __m256i, v);
+                j += 32;
+            }
+        } else {
+            // d in {3, 5, 6, 7}: double pattern to period >= 16, then 16B wild-copy!
+            for j in 0..d {
+                *dst.add(j) = *from.add(j);
+            }
+            let mut k = d;
+            while k < 16 && k < len {
+                std::ptr::copy_nonoverlapping(dst, dst.add(k), k);
+                k <<= 1;
+            }
+            let mut j = k;
+            while j < len {
+                (dst.add(j) as *mut u128).write_unaligned((dst.add(j - k) as *const u128).read_unaligned());
+                j += 16;
+            }
+        }
+    }
 }
 
-/// `decompress` of a block packed by `compress_from` with history `hist`.
-pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, String> {
+#[inline(always)]
+unsafe fn copy_match_scalar(dst: *mut u8, from: *const u8, d: usize, len: usize) {
+    unsafe {
+        if d >= 16 {
+            (dst as *mut u128).write_unaligned((from as *const u128).read_unaligned());
+            if len > 16 {
+                let mut j = 16;
+                while j < len {
+                    (dst.add(j) as *mut u128).write_unaligned((from.add(j) as *const u128).read_unaligned());
+                    j += 16;
+                }
+            }
+        } else if d >= 8 {
+            let mut j = 0;
+            while j < len {
+                (dst.add(j) as *mut u64).write_unaligned((from.add(j) as *const u64).read_unaligned());
+                j += 8;
+            }
+        } else if d == 1 {
+            std::ptr::write_bytes(dst, *from, len);
+        } else if d == 2 {
+            let pat = ((from as *const u16).read_unaligned().to_le() as u64).wrapping_mul(0x0001_0001_0001_0001);
+            let pat16 = (pat as u128) | ((pat as u128) << 64);
+            let mut j = 0;
+            while j < len {
+                (dst.add(j) as *mut u128).write_unaligned(pat16.to_le());
+                j += 16;
+            }
+        } else if d == 4 {
+            let w = (from as *const u32).read_unaligned().to_le() as u64;
+            let pat = w | (w << 32);
+            let pat16 = (pat as u128) | ((pat as u128) << 64);
+            let mut j = 0;
+            while j < len {
+                (dst.add(j) as *mut u128).write_unaligned(pat16.to_le());
+                j += 16;
+            }
+        } else {
+            for j in 0..d {
+                *dst.add(j) = *from.add(j);
+            }
+            let mut k = d;
+            while k < 16 && k < len {
+                std::ptr::copy_nonoverlapping(dst, dst.add(k), k);
+                k <<= 1;
+            }
+            let mut j = k;
+            while j < len {
+                (dst.add(j) as *mut u128).write_unaligned((dst.add(j - k) as *const u128).read_unaligned());
+                j += 16;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn decompress_loop_body<const AVX2: bool>(
+    n_seq: usize,
+    n: usize,
+    hist: &[u8],
+    lit_dec: &mut crate::rans::LitDec<'_>,
+    br: &mut crate::seqc::Dec<'_>,
+    o: *mut u8,
+) -> Result<(usize, usize), String> {
     let e = || "corrupt LZ block".to_string();
     let base = hist.len();
-    let mut r = src;
-    let n_seq = read_varint(&mut r).map_err(|_| e())? as usize;
-    let (&filter, rest) = r.split_first().ok_or_else(e)?;
-    r = rest;
-    if filter > crate::filter::FILTER_ARM64 {
-        return Err(e());
-    }
-    let lit_len = read_varint(&mut r).map_err(|_| e())? as usize;
-    if n_seq > n / MIN_MATCH + 1 || lit_len > r.len() {
-        return Err(e());
-    }
-    let (lit_src, seq_src) = r.split_at(lit_len);
-    let mut lit_dec = crate::rans::LitDec::new(lit_src)?;
-    let mut br = crate::seqc::Dec::new(seq_src, n_seq);
-
-    let cap = n + 32;
-    let mut out: Vec<u8> = crate::pool::take(cap);
-    let o = out.as_mut_ptr();
     let mut ol = 0usize;
     let mut last = 0usize;
     let mut reps = [1usize; REPS];
@@ -943,40 +1179,38 @@ pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, Str
         let lit = sq.lit as usize;
         let len = sq.len as usize;
         let dc = sq.dist as usize;
-        let d = if dc < REPS {
-            if dc == 0 {
-                reps[0]
-            } else if dc == 1 {
-                let v = reps[1];
-                reps[1] = reps[0];
-                reps[0] = v;
-                v
-            } else if dc == 2 {
-                let v = reps[2];
-                reps[2] = reps[1];
-                reps[1] = reps[0];
-                reps[0] = v;
-                v
-            } else {
-                let v = reps[3];
-                reps[3] = reps[2];
-                reps[2] = reps[1];
-                reps[1] = reps[0];
-                reps[0] = v;
-                v
-            }
-        } else {
+        let d = if dc >= REPS {
             let nd = dc - REPS;
             reps[3] = reps[2];
             reps[2] = reps[1];
             reps[1] = reps[0];
             reps[0] = nd;
             nd
+        } else if dc == 0 {
+            reps[0]
+        } else if dc == 1 {
+            let v = reps[1];
+            reps[1] = reps[0];
+            reps[0] = v;
+            v
+        } else if dc == 2 {
+            let v = reps[2];
+            reps[2] = reps[1];
+            reps[1] = reps[0];
+            reps[0] = v;
+            v
+        } else {
+            let v = reps[3];
+            reps[3] = reps[2];
+            reps[2] = reps[1];
+            reps[1] = reps[0];
+            reps[0] = v;
+            v
         };
         if lit > n - ol || len > n - ol - lit || d == 0 || d > base + ol + lit {
             return Err(e());
         }
-        // safety: ol + lit + len <= n (out has 32 spare bytes), last <= base + ol,
+        // safety: ol + lit + len <= n (out has 64 spare bytes), last <= base + ol,
         // d <= base + ol + lit, and copies only read bytes in hist or already written to out
         unsafe {
             if lit > 0 {
@@ -986,28 +1220,14 @@ pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, Str
             let dst = o.add(ol);
             if d <= ol {
                 let from = dst.sub(d);
-                if d >= 16 {
-                    (dst as *mut u128).write_unaligned((from as *const u128).read_unaligned());
-                    if len > 16 {
-                        let mut j = 16;
-                        while j < len {
-                            (dst.add(j) as *mut u128).write_unaligned((from.add(j) as *const u128).read_unaligned());
-                            j += 16;
-                        }
-                    }
-                } else if d >= 8 {
-                    let mut j = 0;
-                    while j < len {
-                        (dst.add(j) as *mut u64).write_unaligned((from.add(j) as *const u64).read_unaligned());
-                        j += 8;
-                    }
-                } else if d == 1 {
-                    std::ptr::write_bytes(dst, *from, len);
+                #[cfg(target_arch = "x86_64")]
+                if AVX2 {
+                    copy_match_avx2(dst, from, d, len);
                 } else {
-                    for j in 0..len {
-                        *dst.add(j) = *from.add(j);
-                    }
+                    copy_match_scalar(dst, from, d, len);
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                copy_match_scalar(dst, from, d, len);
             } else {
                 // match starts in `hist` at `base - (d - ol)`
                 let in_hist = d - ol;
@@ -1027,8 +1247,62 @@ pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, Str
         }
         last = d;
     }
+    Ok((ol, last))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn decompress_loop_avx2(
+    n_seq: usize,
+    n: usize,
+    hist: &[u8],
+    lit_dec: &mut crate::rans::LitDec<'_>,
+    br: &mut crate::seqc::Dec<'_>,
+    o: *mut u8,
+) -> Result<(usize, usize), String> {
+    decompress_loop_body::<true>(n_seq, n, hist, lit_dec, br, o)
+}
+
+pub fn decompress(src: &[u8], n: usize) -> Result<Vec<u8>, String> {
+    decompress_with(src, &[], n)
+}
+
+/// `decompress` of a block packed by `compress_from` with history `hist`.
+pub fn decompress_with(src: &[u8], hist: &[u8], n: usize) -> Result<Vec<u8>, String> {
+    let e = || "corrupt LZ block".to_string();
+    let mut r = src;
+    let n_seq = read_varint(&mut r).map_err(|_| e())? as usize;
+    let (&filter, rest) = r.split_first().ok_or_else(e)?;
+    r = rest;
+    if filter > crate::filter::FILTER_ARM64 {
+        return Err(e());
+    }
+    let lit_len = read_varint(&mut r).map_err(|_| e())? as usize;
+    if n_seq > n / MIN_MATCH + 1 || lit_len > r.len() {
+        return Err(e());
+    }
+    let (lit_src, seq_src) = r.split_at(lit_len);
+    let mut lit_dec = crate::rans::LitDec::new(lit_src)?;
+    let mut br = crate::seqc::Dec::new(seq_src, n_seq);
+
+    let cap = n + 64;
+    let mut out: Vec<u8> = crate::pool::take(cap);
+    let o = out.as_mut_ptr();
+    let (ol, last) = {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe { decompress_loop_avx2(n_seq, n, hist, &mut lit_dec, &mut br, o)? }
+        } else {
+            decompress_loop_body::<false>(n_seq, n, hist, &mut lit_dec, &mut br, o)?
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        decompress_loop_body::<false>(n_seq, n, hist, &mut lit_dec, &mut br, o)?
+    };
     if ol < n {
-        // safety: ol < n, out has 32 spare bytes, last <= base + ol
+        // safety: ol < n, out has 64 spare bytes, last <= base + ol
         unsafe { lit_dec.decode_run(o, ol, n - ol, last, hist)? };
     }
     if br.overrun() {
@@ -1125,6 +1399,53 @@ mod tests {
         let c = super::compress_sparse(&full, hist.len()).unwrap();
         assert!(c.len() < 12_000, "{}", c.len());
         assert_eq!(super::decompress_with(&c, &hist, body.len()).unwrap(), body);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn parse_and_copy_match_avx2_match_scalar() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2"))
+        {
+            return;
+        }
+        let mut v = Vec::with_capacity(120_000);
+        for i in 0..8000u32 {
+            v.extend_from_slice(format!("block-{:04}: alpha beta gamma delta {}\n", i % 137, i % 19).as_bytes());
+        }
+        assert_eq!(
+            unsafe { super::parse_w_avx2::<1, false>(&v, 0, super::FAST) },
+            super::parse_w_body::<1, false, false>(&v, 0, super::FAST),
+        );
+        assert_eq!(
+            unsafe { super::parse_w_avx2::<4, false>(&v, 0, super::STRONG) },
+            super::parse_w_body::<4, false, false>(&v, 0, super::STRONG),
+        );
+        assert_eq!(
+            unsafe { super::parse_w_avx2::<1, true>(&v, 32_768, super::FAST) },
+            super::parse_w_body::<1, true, false>(&v, 32_768, super::FAST),
+        );
+        // Test every match distance d in 1..=64 and lengths 3..=200 (with guard bytes)
+        for d in 1..=64usize {
+            for len in [3usize, 4, 5, 7, 8, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65, 199] {
+                let mut ref_b = vec![0u8; d + len + 64];
+                for j in 0..d {
+                    ref_b[j] = ((j * 37 + 11) & 255) as u8;
+                }
+                let mut avx_b = ref_b.clone();
+                let mut sca_b = ref_b.clone();
+                for j in 0..len {
+                    ref_b[d + j] = ref_b[j];
+                }
+                unsafe {
+                    super::copy_match_avx2(avx_b.as_mut_ptr().add(d), avx_b.as_ptr(), d, len);
+                    super::copy_match_scalar(sca_b.as_mut_ptr().add(d), sca_b.as_ptr(), d, len);
+                }
+                assert_eq!(&avx_b[..d + len], &ref_b[..d + len], "avx2 d={d} len={len}");
+                assert_eq!(&sca_b[..d + len], &ref_b[..d + len], "scalar d={d} len={len}");
+            }
+        }
     }
 
     #[test]
@@ -1727,9 +2048,44 @@ pub(crate) mod seqc {
     #[derive(Clone, Copy)]
     struct Cdf8([u16; 8]);
 
-    #[repr(C, align(16))]
+    #[repr(C, align(32))]
     #[derive(Clone, Copy)]
     struct Cdf16([u16; 16]);
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C, align(16))]
+    struct Align16<T>(T);
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C, align(32))]
+    struct Align32<T>(T);
+
+    /// SSSE3 `pshufb` masks extracting `(lo, hi)` into bytes `0..4` from `v_bnd = [b0..b7]`:
+    /// `sym == 0` -> `[0, b0]`; `sym == k` -> `[b[k-1], b[k]]` (zero branches, zero scalar `imul`!).
+    #[cfg(target_arch = "x86_64")]
+    const LO_HI_SHUF: Align16<[[u8; 16]; 8]> = Align16([
+        [0x80, 0x80, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [0, 1, 2, 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [2, 3, 4, 5, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [4, 5, 6, 7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [6, 7, 8, 9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [8, 9, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [10, 11, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+    ]);
+
+    /// SSSE3 `pshufb` masks extracting lane `k` (`0..8`) into bytes `0..2`.
+    #[cfg(target_arch = "x86_64")]
+    const U16_LANE_SHUF: Align16<[[u8; 16]; 8]> = Align16([
+        [0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [2, 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [4, 5, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [6, 7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [8, 9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        [14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+    ]);
 
     const fn init_cdf8<const M: usize>() -> Cdf8 {
         let mut a = [SCALE as u16; 8];
@@ -1800,7 +2156,18 @@ pub(crate) mod seqc {
 
     struct Target16<const RATE: i32>;
     impl<const RATE: i32> Target16<RATE> {
+        #[cfg(target_arch = "x86_64")]
+        const TABLE: Align32<[[i16; 16]; 16]> = Align32(make_target16::<RATE>());
+        #[cfg(not(target_arch = "x86_64"))]
         const TABLE: [[i16; 16]; 16] = make_target16::<RATE>();
+    }
+
+    #[inline(always)]
+    fn target16_row<const RATE: i32>(sym: usize) -> &'static [i16; 16] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe { Target16::<RATE>::TABLE.0.get_unchecked(sym) }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe { Target16::<RATE>::TABLE.get_unchecked(sym) }
     }
 
     #[cfg(any(test, not(target_arch = "x86_64")))]
@@ -1816,7 +2183,7 @@ pub(crate) mod seqc {
     #[cfg(any(test, not(target_arch = "x86_64")))]
     #[inline(always)]
     fn update_cdf16_scalar<const RATE: i32>(cdf: &mut Cdf16, sym: usize) {
-        let tgt = &Target16::<RATE>::TABLE[sym];
+        let tgt = target16_row::<RATE>(sym);
         for k in 0..16 {
             let c = cdf.0[k] as i16;
             cdf.0[k] = (c + ((tgt[k] - c) >> RATE)) as u16;
@@ -1838,13 +2205,31 @@ pub(crate) mod seqc {
         update_cdf8_scalar::<M, RATE>(cdf, sym);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn update_cdf16_avx2<const RATE: i32>(cdf: &mut Cdf16, sym: usize) {
+        use std::arch::x86_64::*;
+        unsafe {
+            let p = cdf.0.as_mut_ptr() as *mut __m256i;
+            let v = _mm256_load_si256(p);
+            let t = _mm256_load_si256(target16_row::<RATE>(sym).as_ptr() as *const __m256i);
+            _mm256_store_si256(p, _mm256_add_epi16(v, _mm256_srai_epi16::<RATE>(_mm256_sub_epi16(t, v))));
+        }
+    }
+
     #[inline(always)]
-    fn update_cdf16<const RATE: i32>(cdf: &mut Cdf16, sym: usize) {
+    fn update_cdf16<const RATE: i32, const AVX2: bool>(cdf: &mut Cdf16, sym: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 {
+            unsafe { update_cdf16_avx2::<RATE>(cdf, sym) };
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         unsafe {
             use std::arch::x86_64::*;
             let p = cdf.0.as_mut_ptr() as *mut __m128i;
-            let tp = Target16::<RATE>::TABLE.get_unchecked(sym).as_ptr() as *const __m128i;
+            let tp = target16_row::<RATE>(sym).as_ptr() as *const __m128i;
             let v0 = _mm_load_si128(p);
             let v1 = _mm_load_si128(p.add(1));
             let t0 = _mm_loadu_si128(tp);
@@ -2043,10 +2428,10 @@ pub(crate) mod seqc {
         }
 
         #[inline(always)]
-        fn cdf16<const RATE: i32>(&mut self, cdf: &mut Cdf16, sym: usize) {
+        fn cdf16<const RATE: i32, const AVX2: bool>(&mut self, cdf: &mut Cdf16, sym: usize) {
             let lo = if sym == 0 { 0 } else { (self.rng * cdf.0[sym - 1] as u32) >> PROB_BITS };
             let hi = (self.rng * cdf.0[sym] as u32) >> PROB_BITS;
-            update_cdf16::<RATE>(cdf, sym);
+            update_cdf16::<RATE, AVX2>(cdf, sym);
             self.put(lo, hi);
         }
 
@@ -2143,7 +2528,7 @@ pub(crate) mod seqc {
     }
 
     #[inline(always)]
-    fn enc_val<const R_LO: i32, const R_MID: i32, const R_AL: i32>(
+    fn enc_val<const R_LO: i32, const R_MID: i32, const R_AL: i32, const AVX2: bool>(
         e0: &mut EcEnc,
         e1: &mut EcEnc,
         raw: &mut RawW,
@@ -2166,11 +2551,11 @@ pub(crate) mod seqc {
                 if x2 < 255 {
                     let hi = (x2 >> 4) as usize;
                     let lw = (x2 & 15) as usize;
-                    e0.cdf16::<R_AL>(h1, hi);
-                    e1.cdf16::<R_AL>(h2, lw);
+                    e0.cdf16::<R_AL, AVX2>(h1, hi);
+                    e1.cdf16::<R_AL, AVX2>(h2, lw);
                 } else {
-                    e0.cdf16::<R_AL>(h1, 15);
-                    e1.cdf16::<R_AL>(h2, 15);
+                    e0.cdf16::<R_AL, AVX2>(h1, 15);
+                    e1.cdf16::<R_AL, AVX2>(h2, 15);
                     let y = x2 - 255 + 1;
                     let n = 32 - y.leading_zeros();
                     raw.direct(n, 5);
@@ -2180,10 +2565,12 @@ pub(crate) mod seqc {
         }
     }
 
-    fn encode_with_rates<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+    #[inline(always)]
+    fn encode_with_rates_body<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32, const AVX2: bool>(
         seqs: &[Seq],
         mode: u8,
-    ) -> Vec<u8> {
+        out: &mut Vec<u8>,
+    ) {
         let mut m = take_model();
         let (ba, bb, br) = ENC_BUFS.with(|x| std::mem::take(&mut *x.borrow_mut()));
         let cap = seqs.len() * 2 + 64;
@@ -2207,7 +2594,7 @@ pub(crate) mod seqc {
             } else {
                 ea.bit::<R2>(&mut m.run0[r0c], 1);
                 let rc = prev * 4 + prun;
-                enc_val::<R_LO, R_MID, R_AL>(
+                enc_val::<R_LO, R_MID, R_AL, AVX2>(
                     &mut eb,
                     &mut ea,
                     &mut raw,
@@ -2225,7 +2612,7 @@ pub(crate) mod seqc {
                 eb.bit::<R2>(&mut m.is_rep[rep_ctx], 1);
                 ea.cdf8::<4, R2>(&mut m.rep_k[prev * 2 + is_r0 as usize], kind);
                 let mc = kind * 8 + (p_after & 7);
-                enc_val::<R_LO, R_MID, R_AL>(
+                enc_val::<R_LO, R_MID, R_AL, AVX2>(
                     &mut eb,
                     &mut ea,
                     &mut raw,
@@ -2238,7 +2625,7 @@ pub(crate) mod seqc {
             } else {
                 eb.bit::<R2>(&mut m.is_rep[rep_ctx], 0);
                 let mc = REPS * 8 + (p_after & 7);
-                enc_val::<R_LO, R_MID, R_AL>(
+                enc_val::<R_LO, R_MID, R_AL, AVX2>(
                     &mut ea,
                     &mut eb,
                     &mut raw,
@@ -2261,12 +2648,12 @@ pub(crate) mod seqc {
                     let r = d - base;
                     if slot >= 14 {
                         raw.direct(r >> 4, fb - 4);
-                        eb.cdf16::<R_AL>(&mut m.align[p_after & 3], (r & 15) as usize);
+                        eb.cdf16::<R_AL, AVX2>(&mut m.align[p_after & 3], (r & 15) as usize);
                     } else if slot >= 12 {
                         raw.direct(r >> 4, 1);
-                        eb.cdf16::<R_AL>(&mut m.spec_hi[(slot - 10) as usize], (r & 15) as usize);
+                        eb.cdf16::<R_AL, AVX2>(&mut m.spec_hi[(slot - 10) as usize], (r & 15) as usize);
                     } else if slot >= 10 {
-                        eb.cdf16::<R_AL>(&mut m.spec_hi[(slot - 10) as usize], r as usize);
+                        eb.cdf16::<R_AL, AVX2>(&mut m.spec_hi[(slot - 10) as usize], r as usize);
                     } else if slot >= 8 {
                         eb.cdf8::<8, R_SL>(&mut m.spec_lo[(slot - 4) as usize], r as usize);
                     } else if slot >= 6 {
@@ -2283,25 +2670,68 @@ pub(crate) mod seqc {
         }
 
         let (oa, ob, rw) = (ea.finish(), eb.finish(), raw.finish());
-        let mut out = Vec::with_capacity(1 + oa.len() + ob.len() + rw.len() + 24);
+        out.clear();
+        out.reserve(1 + oa.len() + ob.len() + rw.len() + 24);
         out.push(mode);
-        crate::container::write_varint(&mut out, oa.len() as u64);
-        crate::container::write_varint(&mut out, ob.len() as u64);
+        crate::container::write_varint(out, oa.len() as u64);
+        crate::container::write_varint(out, ob.len() as u64);
         out.extend_from_slice(&oa);
         out.extend_from_slice(&ob);
         out.extend_from_slice(&rw);
 
         give_model(m);
         ENC_BUFS.with(|x| *x.borrow_mut() = (oa, ob, rw));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    unsafe fn encode_with_rates_avx2<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+        seqs: &[Seq],
+        mode: u8,
+        out: &mut Vec<u8>,
+    ) {
+        encode_with_rates_body::<R2, R_LO, R_MID, R_SL, R_AL, true>(seqs, mode, out);
+    }
+
+    fn encode_with_rates_into<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+        seqs: &[Seq],
+        mode: u8,
+        out: &mut Vec<u8>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            unsafe { encode_with_rates_avx2::<R2, R_LO, R_MID, R_SL, R_AL>(seqs, mode, out) };
+            return;
+        }
+        encode_with_rates_body::<R2, R_LO, R_MID, R_SL, R_AL, false>(seqs, mode, out);
+    }
+
+    #[cfg(test)]
+    fn encode_with_rates<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+        seqs: &[Seq],
+        mode: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_with_rates_into::<R2, R_LO, R_MID, R_SL, R_AL>(seqs, mode, &mut out);
         out
     }
 
-    pub fn encode(seqs: &[Seq]) -> Vec<u8> {
+    pub fn encode_into(seqs: &[Seq], out: &mut Vec<u8>) {
         if choose_mode(seqs) == 0 {
-            encode_with_rates::<5, 6, 6, 6, 7>(seqs, 0)
+            encode_with_rates_into::<5, 6, 6, 6, 7>(seqs, 0, out);
         } else {
-            encode_with_rates::<6, 7, 7, 7, 8>(seqs, 1)
+            encode_with_rates_into::<6, 7, 7, 7, 8>(seqs, 1, out);
         }
+    }
+
+    #[cfg(test)]
+    pub fn encode(seqs: &[Seq]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_into(seqs, &mut out);
+        out
     }
 
     // ---------------------------------------------------------------- decoder (15-bit EC)
@@ -2443,8 +2873,73 @@ pub(crate) mod seqc {
             sym
         }
 
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,bmi1,bmi2")]
+        #[inline]
+        unsafe fn cdf8_avx2<const FAST: bool, const M: usize, const RATE: i32>(&mut self, cdf: &mut Cdf8) -> usize {
+            use std::arch::x86_64::*;
+            let val = (self.dif >> 49) as u16;
+            let (sym, lo, hi) = unsafe {
+                let p = cdf.0.as_mut_ptr() as *mut __m128i;
+                let v_cdf = _mm_load_si128(p);
+                let v_rng2 = _mm_set1_epi16((self.rng << 1) as i16);
+                let v_bnd = _mm_mulhi_epu16(v_rng2, _mm_slli_epi16(v_cdf, 1));
+                let cmp = _mm_cmpgt_epi16(v_bnd, _mm_set1_epi16(val as i16));
+                let sym = (_mm_movemask_epi8(cmp) as u32).trailing_zeros() as usize >> 1;
+                // Extract (lo, hi) straight from `v_bnd` via 1-cycle `pshufb` (no branch, no scalar `imul`!)
+                let shuf = _mm_load_si128(LO_HI_SHUF.0.get_unchecked(sym).as_ptr() as *const __m128i);
+                let lh = _mm_cvtsi128_si32(_mm_shuffle_epi8(v_bnd, shuf)) as u32;
+                let lo = lh & 0xFFFF;
+                let hi = lh >> 16;
+                let t = _mm_loadu_si128(Target8::<M, RATE>::TABLE.get_unchecked(sym).as_ptr() as *const __m128i);
+                let nv = _mm_add_epi16(v_cdf, _mm_srai_epi16::<RATE>(_mm_sub_epi16(t, v_cdf)));
+                _mm_store_si128(p, nv);
+                (sym, lo, hi)
+            };
+            self.renorm::<FAST>(lo, hi);
+            sym
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,bmi1,bmi2")]
+        #[inline]
+        unsafe fn cdf16_avx2<const FAST: bool, const RATE: i32>(&mut self, cdf: &mut Cdf16) -> usize {
+            use std::arch::x86_64::*;
+            let val = (self.dif >> 49) as u16;
+            let (sym, lo, hi) = unsafe {
+                let p = cdf.0.as_mut_ptr() as *mut __m256i;
+                let v_cdf = _mm256_load_si256(p);
+                let v_rng2 = _mm256_set1_epi16((self.rng << 1) as i16);
+                let v_bnd = _mm256_mulhi_epu16(v_rng2, _mm256_slli_epi16(v_cdf, 1));
+                let cmp = _mm256_cmpgt_epi16(v_bnd, _mm256_set1_epi16(val as i16));
+                let sym = (_mm256_movemask_epi8(cmp) as u32).trailing_zeros() as usize >> 1;
+                let lo128 = _mm256_castsi256_si128(v_bnd);
+                let hi128 = _mm256_extracti128_si256::<1>(v_bnd);
+                let (lo, hi) = if sym < 8 {
+                    let shuf = _mm_load_si128(LO_HI_SHUF.0.get_unchecked(sym).as_ptr() as *const __m128i);
+                    let lh = _mm_cvtsi128_si32(_mm_shuffle_epi8(lo128, shuf)) as u32;
+                    (lh & 0xFFFF, lh >> 16)
+                } else {
+                    let prev_hi = _mm_alignr_epi8::<14>(hi128, lo128);
+                    let sh = _mm_load_si128(U16_LANE_SHUF.0.get_unchecked(sym - 8).as_ptr() as *const __m128i);
+                    let lo = _mm_cvtsi128_si32(_mm_shuffle_epi8(prev_hi, sh)) as u32 & 0xFFFF;
+                    let hi = _mm_cvtsi128_si32(_mm_shuffle_epi8(hi128, sh)) as u32 & 0xFFFF;
+                    (lo, hi)
+                };
+                let t = _mm256_load_si256(target16_row::<RATE>(sym).as_ptr() as *const __m256i);
+                _mm256_store_si256(p, _mm256_add_epi16(v_cdf, _mm256_srai_epi16::<RATE>(_mm256_sub_epi16(t, v_cdf))));
+                (sym, lo, hi)
+            };
+            self.renorm::<FAST>(lo, hi);
+            sym
+        }
+
         #[inline(always)]
-        fn cdf8<const FAST: bool, const M: usize, const RATE: i32>(&mut self, cdf: &mut Cdf8) -> usize {
+        fn cdf8<const FAST: bool, const M: usize, const RATE: i32, const AVX2: bool>(&mut self, cdf: &mut Cdf8) -> usize {
+            #[cfg(target_arch = "x86_64")]
+            if AVX2 {
+                return unsafe { self.cdf8_avx2::<FAST, M, RATE>(cdf) };
+            }
             let val = (self.dif >> 49) as u16;
             #[cfg(target_arch = "x86_64")]
             let (sym, lo, hi) = unsafe {
@@ -2490,7 +2985,11 @@ pub(crate) mod seqc {
         }
 
         #[inline(always)]
-        fn cdf16<const FAST: bool, const RATE: i32>(&mut self, cdf: &mut Cdf16) -> usize {
+        fn cdf16<const FAST: bool, const RATE: i32, const AVX2: bool>(&mut self, cdf: &mut Cdf16) -> usize {
+            #[cfg(target_arch = "x86_64")]
+            if AVX2 {
+                return unsafe { self.cdf16_avx2::<FAST, RATE>(cdf) };
+            }
             let val = (self.dif >> 49) as u16;
             #[cfg(target_arch = "x86_64")]
             let (sym, lo, hi) = unsafe {
@@ -2513,7 +3012,7 @@ pub(crate) mod seqc {
                     (self.rng * *cdf.0.get_unchecked(sym - 1) as u32) >> PROB_BITS
                 };
                 let hi = (self.rng * *cdf.0.get_unchecked(sym) as u32) >> PROB_BITS;
-                let tp = Target16::<RATE>::TABLE.get_unchecked(sym).as_ptr() as *const __m128i;
+                let tp = target16_row::<RATE>(sym).as_ptr() as *const __m128i;
                 let t0 = _mm_loadu_si128(tp);
                 let t1 = _mm_loadu_si128(tp.add(1));
                 _mm_store_si128(p, _mm_add_epi16(v_cdf0, _mm_srai_epi16::<RATE>(_mm_sub_epi16(t0, v_cdf0))));
@@ -2551,16 +3050,16 @@ pub(crate) mod seqc {
             return 0;
         }
         let k = *rpos >> 3;
-        let w = match raw.get(k..k + 8) {
-            Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
-            None => {
-                let mut t = [0u8; 8];
-                if k < raw.len() {
-                    let r = &raw[k..];
-                    t[..r.len()].copy_from_slice(r);
-                }
-                u64::from_le_bytes(t)
+        let w = if k + 8 <= raw.len() {
+            // safety: k + 8 <= raw.len()
+            unsafe { (raw.as_ptr().add(k) as *const u64).read_unaligned() }.to_le()
+        } else {
+            let mut t = [0u8; 8];
+            if k < raw.len() {
+                let r = &raw[k..];
+                t[..r.len()].copy_from_slice(r);
             }
+            u64::from_le_bytes(t)
         };
         let sh = *rpos & 7;
         *rpos += n as usize;
@@ -2569,7 +3068,7 @@ pub(crate) mod seqc {
 
     #[cold]
     #[inline(never)]
-    fn dec_val_high<const FAST: bool, const R_AL: i32, const A_FIRST: bool>(
+    fn dec_val_high<const FAST: bool, const R_AL: i32, const A_FIRST: bool, const AVX2: bool>(
         a: &mut EcDec<'_>,
         b: &mut EcDec<'_>,
         raw: &[u8],
@@ -2578,11 +3077,11 @@ pub(crate) mod seqc {
         h2_arr: &mut [Cdf16; 16],
         bad: &mut bool,
     ) -> Option<u32> {
-        let hi = if A_FIRST { a.cdf16::<FAST, R_AL>(h1) } else { b.cdf16::<FAST, R_AL>(h1) };
+        let hi = if A_FIRST { a.cdf16::<FAST, R_AL, AVX2>(h1) } else { b.cdf16::<FAST, R_AL, AVX2>(h1) };
         let lw = if A_FIRST {
-            b.cdf16::<FAST, R_AL>(&mut h2_arr[hi])
+            b.cdf16::<FAST, R_AL, AVX2>(&mut h2_arr[hi])
         } else {
-            a.cdf16::<FAST, R_AL>(&mut h2_arr[hi])
+            a.cdf16::<FAST, R_AL, AVX2>(&mut h2_arr[hi])
         };
         let x2 = ((hi << 4) | lw) as u32;
         if x2 < 255 {
@@ -2599,7 +3098,7 @@ pub(crate) mod seqc {
     }
 
     #[inline(always)]
-    fn dec_val<const FAST: bool, const R_LO: i32, const R_MID: i32, const R_AL: i32, const A_FIRST: bool>(
+    fn dec_val<const FAST: bool, const R_LO: i32, const R_MID: i32, const R_AL: i32, const A_FIRST: bool, const AVX2: bool>(
         a: &mut EcDec<'_>,
         b: &mut EcDec<'_>,
         raw: &[u8],
@@ -2610,19 +3109,19 @@ pub(crate) mod seqc {
         h2_arr: &mut [Cdf16; 16],
         bad: &mut bool,
     ) -> Option<u32> {
-        let s0 = if A_FIRST { a.cdf8::<FAST, 8, R_LO>(lo) } else { b.cdf8::<FAST, 8, R_LO>(lo) };
+        let s0 = if A_FIRST { a.cdf8::<FAST, 8, R_LO, AVX2>(lo) } else { b.cdf8::<FAST, 8, R_LO, AVX2>(lo) };
         if s0 < 7 {
             return Some(s0 as u32);
         }
-        let s1 = if A_FIRST { b.cdf8::<FAST, 8, R_MID>(mid) } else { a.cdf8::<FAST, 8, R_MID>(mid) };
+        let s1 = if A_FIRST { b.cdf8::<FAST, 8, R_MID, AVX2>(mid) } else { a.cdf8::<FAST, 8, R_MID, AVX2>(mid) };
         if s1 < 7 {
             return Some(7 + s1 as u32);
         }
-        dec_val_high::<FAST, R_AL, A_FIRST>(a, b, raw, rpos, h1, h2_arr, bad)
+        dec_val_high::<FAST, R_AL, A_FIRST, AVX2>(a, b, raw, rpos, h1, h2_arr, bad)
     }
 
     #[inline(always)]
-    fn step_seq<const FAST: bool, const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+    fn step_seq<const FAST: bool, const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32, const AVX2: bool>(
         a: &mut EcDec<'_>,
         b: &mut EcDec<'_>,
         raw: &[u8],
@@ -2639,7 +3138,7 @@ pub(crate) mod seqc {
             0u32
         } else {
             let rc = *prev * 4 + *prun;
-            let x = dec_val::<FAST, R_LO, R_MID, R_AL, false>(
+            let x = dec_val::<FAST, R_LO, R_MID, R_AL, false, AVX2>(
                 a,
                 b,
                 raw,
@@ -2656,9 +3155,9 @@ pub(crate) mod seqc {
         let is_r0 = run == 0;
         let rep_ctx = (*prev * 4 + is_r0 as usize + 2 * *prev0 as usize) * 4 + (p_after & 3);
         let (v, kind, dist) = if b.bit::<FAST, R2>(&mut m.is_rep[rep_ctx]) != 0 {
-            let k = a.cdf8::<FAST, 4, R2>(&mut m.rep_k[*prev * 2 + is_r0 as usize]);
+            let k = a.cdf8::<FAST, 4, R2, AVX2>(&mut m.rep_k[*prev * 2 + is_r0 as usize]);
             let mc = k * 8 + (p_after & 7);
-            let v = dec_val::<FAST, R_LO, R_MID, R_AL, false>(
+            let v = dec_val::<FAST, R_LO, R_MID, R_AL, false, AVX2>(
                 a,
                 b,
                 raw,
@@ -2672,7 +3171,7 @@ pub(crate) mod seqc {
             (v, k, k as u32)
         } else {
             let mc = REPS * 8 + (p_after & 7);
-            let v = dec_val::<FAST, R_LO, R_MID, R_AL, true>(
+            let v = dec_val::<FAST, R_LO, R_MID, R_AL, true, AVX2>(
                 a,
                 b,
                 raw,
@@ -2684,8 +3183,8 @@ pub(crate) mod seqc {
                 bad,
             )?;
             let ls = SLOT_CTX[(v as usize).min(15)] as usize;
-            let shi = b.cdf8::<FAST, 8, R_SL>(&mut m.slot_hi[ls]);
-            let slo = a.cdf8::<FAST, 8, R_SL>(&mut m.slot_lo[ls][shi]);
+            let shi = b.cdf8::<FAST, 8, R_SL, AVX2>(&mut m.slot_hi[ls]);
+            let slo = a.cdf8::<FAST, 8, R_SL, AVX2>(&mut m.slot_lo[ls][shi]);
             let slot = ((shi << 3) | slo) as u32;
             let d = if slot < 4 {
                 slot
@@ -2693,17 +3192,17 @@ pub(crate) mod seqc {
                 let fb = (slot >> 1) - 1;
                 let base = (2 | (slot & 1)) << fb;
                 let r = if slot >= 14 {
-                    (direct_bits(raw, rpos, fb - 4) << 4) | b.cdf16::<FAST, R_AL>(&mut m.align[p_after & 3]) as u32
+                    (direct_bits(raw, rpos, fb - 4) << 4) | b.cdf16::<FAST, R_AL, AVX2>(&mut m.align[p_after & 3]) as u32
                 } else if slot >= 12 {
-                    (direct_bits(raw, rpos, 1) << 4) | b.cdf16::<FAST, R_AL>(&mut m.spec_hi[(slot - 10) as usize]) as u32
+                    (direct_bits(raw, rpos, 1) << 4) | b.cdf16::<FAST, R_AL, AVX2>(&mut m.spec_hi[(slot - 10) as usize]) as u32
                 } else if slot >= 10 {
-                    b.cdf16::<FAST, R_AL>(&mut m.spec_hi[(slot - 10) as usize]) as u32
+                    b.cdf16::<FAST, R_AL, AVX2>(&mut m.spec_hi[(slot - 10) as usize]) as u32
                 } else if slot >= 8 {
-                    b.cdf8::<FAST, 8, R_SL>(&mut m.spec_lo[(slot - 4) as usize]) as u32
+                    b.cdf8::<FAST, 8, R_SL, AVX2>(&mut m.spec_lo[(slot - 4) as usize]) as u32
                 } else if slot >= 6 {
-                    b.cdf8::<FAST, 4, R_SL>(&mut m.spec_lo[(slot - 4) as usize]) as u32
+                    b.cdf8::<FAST, 4, R_SL, AVX2>(&mut m.spec_lo[(slot - 4) as usize]) as u32
                 } else {
-                    b.cdf8::<FAST, 2, R_SL>(&mut m.spec_lo[(slot - 4) as usize]) as u32
+                    b.cdf8::<FAST, 2, R_SL, AVX2>(&mut m.spec_lo[(slot - 4) as usize]) as u32
                 };
                 base + r
             };
@@ -2718,7 +3217,7 @@ pub(crate) mod seqc {
 
     #[cold]
     #[inline(never)]
-    fn step_seq_slow<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+    fn step_seq_slow<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32, const AVX2: bool>(
         a: &mut EcDec<'_>,
         b: &mut EcDec<'_>,
         raw: &[u8],
@@ -2730,7 +3229,7 @@ pub(crate) mod seqc {
         prun: &mut usize,
         bad: &mut bool,
     ) -> Option<Seq> {
-        step_seq::<false, R2, R_LO, R_MID, R_SL, R_AL>(a, b, raw, rpos, m, pos, prev, prev0, prun, bad)
+        step_seq::<false, R2, R_LO, R_MID, R_SL, R_AL, AVX2>(a, b, raw, rpos, m, pos, prev, prev0, prun, bad)
     }
 
     /// Register-resident batch sequence decoder using two alternating 15-bit range decoders.
@@ -2810,8 +3309,8 @@ pub(crate) mod seqc {
             self.bad || self.a.overrun() || self.b.overrun() || self.rpos > self.raw.len() * 8
         }
 
-        #[inline(never)]
-        fn fill_batch<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+        #[inline(always)]
+        fn fill_batch_body<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32, const AVX2: bool>(
             &mut self,
             want: usize,
         ) -> Option<Seq> {
@@ -2828,11 +3327,11 @@ pub(crate) mod seqc {
             let m = unsafe { &mut *m_ptr };
             for k in 0..want {
                 let sq = if a.rem() >= 20 && b.rem() >= 20 {
-                    step_seq::<true, R2, R_LO, R_MID, R_SL, R_AL>(
+                    step_seq::<true, R2, R_LO, R_MID, R_SL, R_AL, AVX2>(
                         &mut a, &mut b, raw, &mut rpos, m, &mut pos, &mut prev, &mut prev0, &mut prun, &mut bad,
                     )
                 } else {
-                    step_seq_slow::<R2, R_LO, R_MID, R_SL, R_AL>(
+                    step_seq_slow::<R2, R_LO, R_MID, R_SL, R_AL, AVX2>(
                         &mut a, &mut b, raw, &mut rpos, m, &mut pos, &mut prev, &mut prev0, &mut prun, &mut bad,
                     )
                 };
@@ -2863,6 +3362,31 @@ pub(crate) mod seqc {
             self.bn = want;
             self.bi = 1;
             Some(unsafe { *self.buf.get_unchecked(0) })
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,bmi1,bmi2")]
+        #[inline(never)]
+        unsafe fn fill_batch_avx2<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+            &mut self,
+            want: usize,
+        ) -> Option<Seq> {
+            self.fill_batch_body::<R2, R_LO, R_MID, R_SL, R_AL, true>(want)
+        }
+
+        #[inline(never)]
+        fn fill_batch<const R2: i32, const R_LO: i32, const R_MID: i32, const R_SL: i32, const R_AL: i32>(
+            &mut self,
+            want: usize,
+        ) -> Option<Seq> {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("bmi2")
+            {
+                return unsafe { self.fill_batch_avx2::<R2, R_LO, R_MID, R_SL, R_AL>(want) };
+            }
+            self.fill_batch_body::<R2, R_LO, R_MID, R_SL, R_AL, false>(want)
         }
 
         #[cold]
@@ -2908,14 +3432,29 @@ pub(crate) mod seqc {
                 }
                 let mut ds = EcDec::new(&raw);
                 let mut dv = EcDec::new(&raw);
+                #[cfg(target_arch = "x86_64")]
+                let mut da = EcDec::new(&raw);
+                #[cfg(target_arch = "x86_64")]
+                let mut ca = init_cdf8::<M>();
+                #[cfg(target_arch = "x86_64")]
+                let has_avx2 = std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi1")
+                    && std::arch::is_x86_feature_detected!("bmi2");
                 for step in 0..2000 {
                     let a = ds.cdf8_scalar::<false, M, RATE>(&mut cs);
-                    let b = dv.cdf8::<false, M, RATE>(&mut cv);
+                    let b = dv.cdf8::<false, M, RATE, false>(&mut cv);
                     assert_eq!(a, b, "Cdf8 sym mismatch M={M} RATE={RATE} step={step}");
                     assert_eq!(cs.0, cv.0, "Cdf8 state mismatch M={M} RATE={RATE} step={step}");
                     assert_eq!(ds.rng, dv.rng);
                     assert_eq!(ds.dif, dv.dif);
                     assert_eq!(ds.cnt, dv.cnt);
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2 {
+                        let c = unsafe { da.cdf8_avx2::<false, M, RATE>(&mut ca) };
+                        assert_eq!(a, c, "Cdf8 AVX2 sym mismatch M={M} RATE={RATE} step={step}");
+                        assert_eq!(cs.0, ca.0, "Cdf8 AVX2 state mismatch M={M} RATE={RATE} step={step}");
+                        assert_eq!((ds.rng, ds.dif, ds.cnt), (da.rng, da.dif, da.cnt));
+                    }
                     assert_eq!(cv.0[M - 1], SCALE as u16);
                     for k in 0..M {
                         let prev = if k == 0 { 0 } else { cv.0[k - 1] };
@@ -2934,14 +3473,29 @@ pub(crate) mod seqc {
                 }
                 let mut ds = EcDec::new(&raw);
                 let mut dv = EcDec::new(&raw);
+                #[cfg(target_arch = "x86_64")]
+                let mut da = EcDec::new(&raw);
+                #[cfg(target_arch = "x86_64")]
+                let mut ca = init_cdf16();
+                #[cfg(target_arch = "x86_64")]
+                let has_avx2 = std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi1")
+                    && std::arch::is_x86_feature_detected!("bmi2");
                 for step in 0..2000 {
                     let a = ds.cdf16_scalar::<false, RATE>(&mut cs);
-                    let b = dv.cdf16::<false, RATE>(&mut cv);
+                    let b = dv.cdf16::<false, RATE, false>(&mut cv);
                     assert_eq!(a, b, "Cdf16 sym mismatch RATE={RATE} step={step}");
                     assert_eq!(cs.0, cv.0, "Cdf16 state mismatch RATE={RATE} step={step}");
                     assert_eq!(ds.rng, dv.rng);
                     assert_eq!(ds.dif, dv.dif);
                     assert_eq!(ds.cnt, dv.cnt);
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2 {
+                        let c = unsafe { da.cdf16_avx2::<false, RATE>(&mut ca) };
+                        assert_eq!(a, c, "Cdf16 AVX2 sym mismatch RATE={RATE} step={step}");
+                        assert_eq!(cs.0, ca.0, "Cdf16 AVX2 state mismatch RATE={RATE} step={step}");
+                        assert_eq!((ds.rng, ds.dif, ds.cnt), (da.rng, da.dif, da.cnt));
+                    }
                     assert_eq!(cv.0[15], SCALE as u16);
                     for k in 0..16 {
                         let prev = if k == 0 { 0 } else { cv.0[k - 1] };
